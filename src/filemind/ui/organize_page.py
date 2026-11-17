@@ -1,6 +1,7 @@
 """The managed-file, duplicate, and move-plan views."""
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from filemind.library import DuplicateReport
 from filemind.organize import OrganizationSnapshot, archived, suggested_tag
 from filemind.storage import FileRecord, MovePlan
 from filemind.ui.pages import ROLE, STATUS, _actions, _add_item, _list, button, file_origin, label
@@ -69,6 +71,11 @@ class OrganizePage(QWidget):
         self.duplicates = _list("DuplicateFiles", "完全重复文件的位置")
         self.duplicates.setWordWrap(False)
         self.duplicate_summary = label("按文件内容检查完全重复的副本。", "Hint", wrap=True)
+        self.scan_duplicates = button("扫描重复文件", "ScanDuplicates")
+        self.locate_duplicate = button("定位文件", "LocateDuplicate")
+        self.locate_duplicate.setEnabled(False)
+        self.duplicates.currentItemChanged.connect(self._duplicate_selection_changed)
+        duplicates.addLayout(_actions(self.scan_duplicates, self.locate_duplicate))
         duplicates.addWidget(self.duplicate_summary)
         duplicates.addWidget(self.duplicates, 1)
 
@@ -179,27 +186,7 @@ class OrganizePage(QWidget):
                     self.files.setCurrentItem(item)
         self._filter_files()
 
-        with QSignalBlocker(self.duplicates):
-            selected = self.duplicates.currentItem()
-            previous = selected.data(ROLE)[0].id if selected else None
-            self.duplicates.clear()
-            for number, group in enumerate(snapshot.duplicates, 1):
-                for file in group:
-                    description = f"第 {number} 组  ·  {len(group)} 份  ·  {file_origin(file)}"
-                    item = _add_item(
-                        self.duplicates, f"{file.name}\n{description}", (file, description)
-                    )
-                    item.setToolTip(
-                        self._full_path(file) if file.source_path else file.relative_path
-                    )
-                    if file.id == previous:
-                        self.duplicates.setCurrentItem(item)
-        count = len(snapshot.duplicates)
-        self.duplicate_summary.setText(
-            f"找到 {count} 组内容完全相同的文件。逐项选择可查看所在位置。"
-            if count
-            else "当前索引中没有内容完全相同的文件。"
-        )
+        self._show_duplicates(snapshot.duplicates)
 
         with QSignalBlocker(self.history):
             self.history.clear()
@@ -218,6 +205,51 @@ class OrganizePage(QWidget):
             if snapshot.plan:
                 self.history.setCurrentIndex(self.history.findData(snapshot.plan.id))
         self.show_plan(snapshot.plan)
+
+    def selected_duplicate(self) -> FileRecord | None:
+        item = self.duplicates.currentItem()
+        return item.data(ROLE)[0] if item is not None else None
+
+    def _duplicate_selection_changed(self) -> None:
+        self.locate_duplicate.setEnabled(self.selected_duplicate() is not None)
+
+    def show_duplicate_report(self, report: DuplicateReport) -> None:
+        groups = [
+            tuple(replace(file, sha256=group.sha256) for file in group.files)
+            for group in report.groups
+        ]
+        self._show_duplicates(groups, skipped=report.skipped)
+
+    def _show_duplicates(self, groups: list[tuple[FileRecord, ...]], *, skipped: int = 0) -> None:
+        with QSignalBlocker(self.duplicates):
+            selected = self.duplicates.currentItem()
+            previous = selected.data(ROLE)[0].id if selected else None
+            self.duplicates.clear()
+            for number, group in enumerate(groups, 1):
+                for file in group:
+                    description = f"第 {number} 组  ·  {len(group)} 份  ·  {file_origin(file)}"
+                    item = _add_item(
+                        self.duplicates, f"{file.name}\n{description}", (file, description)
+                    )
+                    item.setToolTip(
+                        self._full_path(file) if file.source_path else file.relative_path
+                    )
+                    if file.id == previous:
+                        self.duplicates.setCurrentItem(item)
+            if self.duplicates.currentItem() is None:
+                self.duplicates.setCurrentRow(0)
+        count = len(groups)
+        summary = (
+            f"找到 {count} 组内容完全相同的文件。逐项选择可查看所在位置。"
+            if count
+            else "当前索引中没有内容完全相同的文件。"
+        )
+
+        if skipped:
+            summary += f" 跳过 {skipped:,} 个无法访问或已变化的文件。"
+        self.duplicate_summary.setText(summary)
+        self._duplicate_selection_changed()
+        self.detail_changed.emit()
 
     def _filter_files(self) -> None:
         query = self.filter.text().strip().casefold()

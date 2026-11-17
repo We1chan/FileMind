@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QShowEvent,
     QTextCursor,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,11 +44,12 @@ from PySide6.QtWidgets import (
 from filemind.config import AppPaths
 from filemind.continuous import ContinuousIndex
 from filemind.documents import EXTENSIONS
-from filemind.library import FileAccessError, ImportReport, Library
+from filemind.library import DuplicateReport, FileAccessError, ImportReport, Library, suggested_tags
 from filemind.organize import OrganizationSnapshot
 from filemind.qa import Questions, RemoteSettings
 from filemind.search import MAX_QUERY_CHARS, Search
 from filemind.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
+from filemind.ui.organization import TagDialog
 from filemind.ui.organize_page import OrganizePage
 from filemind.ui.pages import (
     PAGE_COUNT_ROLE,
@@ -232,6 +234,15 @@ class MainWindow(QMainWindow):
         self.detail_title = label("", "SectionTitle")
         self.detail_hint = label("", "Hint", wrap=True)
         self.detail_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.detail_value = QPlainTextEdit()
+        self.detail_value.setReadOnly(True)
+        self.detail_value.setMaximumHeight(100)
+        self.detail_value.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.tags_button = button("编辑标签", "EditTags")
+        self.cancel_duplicate_scan = button("取消重复文件扫描", "CancelDuplicateScan")
+        self.cancel_duplicate_scan.clicked.connect(self._cancel_duplicate_scan)
+        self.statusBar().addPermanentWidget(self.cancel_duplicate_scan)
+        self.cancel_duplicate_scan.hide()
         self.preview = QPlainTextEdit()
         self.preview.setObjectName("SourcePreview")
         self.preview.setAccessibleName("引用对应的原文")
@@ -421,6 +432,8 @@ class MainWindow(QMainWindow):
         detail_layout.setSpacing(10)
         detail_layout.addWidget(self.detail_title)
         detail_layout.addWidget(self.detail_hint)
+        detail_layout.addWidget(self.detail_value)
+        detail_layout.addWidget(self.tags_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.pdf = PdfReader()
         self.pdf.render_failed.connect(self._pdf_failed)
         self.pdf.page_count_found.connect(self._show_pdf_page_count)
@@ -547,6 +560,8 @@ class MainWindow(QMainWindow):
         self.detail_title.setText(page.detail_title)
         self.detail_hint.setText(page.detail_hint)
         self.pdf.reset()
+        self.detail_value.hide()
+        self.tags_button.hide()
         self.detail_hint.show()
         self.detail_title.show()
         self.detail_placeholder.setVisible(page.key == "search")
@@ -581,6 +596,7 @@ class MainWindow(QMainWindow):
         library.files.itemActivated.connect(self._preview_file)
         library.files.currentItemChanged.connect(self._file_detail)
         library.retry_button.clicked.connect(lambda: self._retry(library.selected_file()))
+        self.tags_button.clicked.connect(self._edit_tags)
 
         search = self.search_page
         search.find_button.clicked.connect(lambda: self._search(False))
@@ -598,6 +614,8 @@ class MainWindow(QMainWindow):
 
         organize = self.organize_page
         organize.refresh.clicked.connect(self._reload_organization)
+        organize.scan_duplicates.clicked.connect(self._scan_duplicates)
+        organize.locate_duplicate.clicked.connect(self._locate_duplicate)
         organize.detail_changed.connect(self._organization_detail)
         organize.save_tags.clicked.connect(self._save_organization_tags)
         organize.tag_input.returnPressed.connect(self._save_organization_tags)
@@ -719,6 +737,9 @@ class MainWindow(QMainWindow):
             self.organize_page.details,
         ):
             page.setEnabled(enabled)
+        self.tags_button.setEnabled(enabled)
+        if enabled:
+            self.cancel_duplicate_scan.hide()
 
     def _finished(self) -> None:
         task = self.task
@@ -1025,6 +1046,49 @@ class MainWindow(QMainWindow):
         self._reset_detail()
         if file := self.library_page.selected_file():
             self._display_file(file)
+            self.tags_button.show()
+
+    def _edit_tags(self) -> None:
+        file = self.library_page.selected_file()
+        if file is None:
+            return
+        dialog = TagDialog(self, file, self.store.file_tags(file.id), suggested_tags(file))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            tags = dialog.tags()
+            self._start(
+                "正在保存标签…",
+                lambda _: self.library.set_file_tags(file.id, tags),
+                self._tags_saved,
+                writes=True,
+            )
+        dialog.deleteLater()
+
+    def _tags_saved(self, _result: object) -> None:
+        self._file_detail()
+        self.statusBar().showMessage("标签已保存。", 3500)
+
+    def _scan_duplicates(self) -> None:
+        if self.task is not None or self.closing:
+            return
+        self._start("正在扫描完全重复的文件…", self.library.find_duplicates, self._duplicates_found)
+        self.cancel_duplicate_scan.setEnabled(True)
+        self.cancel_duplicate_scan.show()
+
+    def _cancel_duplicate_scan(self) -> None:
+        if self.task is not None:
+            self.task.requestInterruption()
+            self.cancel_duplicate_scan.setEnabled(False)
+            self.statusBar().showMessage("正在取消重复文件扫描…")
+
+    def _duplicates_found(self, report: DuplicateReport | None) -> None:
+        if report is None:
+            self.statusBar().showMessage("已取消重复文件扫描。", 3500)
+        else:
+            self.organize_page.show_duplicate_report(report)
+
+    def _locate_duplicate(self) -> None:
+        if file := self.organize_page.selected_duplicate():
+            self._locate(self.store.file(file.id))
 
     def _task_detail(self) -> None:
         if self.pages.currentIndex() != 3:
@@ -1037,14 +1101,22 @@ class MainWindow(QMainWindow):
             self.detail_hint.setText(f"{entry.path}\n\n{entry.reason or '只读关联目录'}")
 
     def _display_file(self, file: FileRecord) -> None:
+        tags = self.store.file_tags(file.id)
         parts = (
             file.name,
             file_origin(file),
             STATUS[file.status],
             file.reason,
-            str(self.library.path_for(file)),
+            "标签\n" + "、".join(tags) if tags else "",
+            "文件路径",
         )
         self.detail_hint.setText("\n\n".join(filter(None, parts)))
+        self._show_detail_value(str(self.library.path_for(file)), "文件路径")
+
+    def _show_detail_value(self, value: str, name: str) -> None:
+        self.detail_value.setAccessibleName(name)
+        self.detail_value.setPlainText(value)
+        self.detail_value.show()
 
     def _organization_detail(self) -> None:
         if PAGES[self.pages.currentIndex()].key == "organize":
@@ -1261,6 +1333,8 @@ class MainWindow(QMainWindow):
             f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
         )
         self.detail_placeholder.hide()
+        self.detail_value.hide()
+        self.tags_button.hide()
         self.preview.setPlainText(passage.section_text)
         offset = passage.text.find(quote) if quote else -1
         start = passage.start + offset if offset >= 0 else passage.start

@@ -10,6 +10,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QDialogButtonBox,
     QFileDialog,
     QLabel,
     QMessageBox,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from filemind.config import AppPaths
 from filemind.storage import LocalStore
+from filemind.ui.organization import TagDialog
 from filemind.ui.pages import PAGE_COUNT_ROLE
 from filemind.ui.tray import TrayMenu
 from filemind.ui.window import MainWindow
@@ -224,7 +226,9 @@ def test_desktop_organization_flow(
     source = tmp_path / "计算机学院_跨学期课程项目阶段验收材料（含代码及实验记录）_最终提交版.txt"
     source.write_text("FIRST/FOLLOW 用于构造预测分析表。", encoding="utf-8")
     monkeypatch.setattr(
-        QFileDialog, "getOpenFileNames", staticmethod(lambda *a, **k: ([str(source)], ""))
+        QFileDialog,
+        "getOpenFileNames",
+        staticmethod(lambda *a, **k: ([str(source)], "")),
     )
     paths = AppPaths.resolve(tmp_path / "app")
     paths.prepare()
@@ -478,7 +482,9 @@ def test_desktop_import_search_and_open_citation(
     source = tmp_path / "编译原理.txt"
     source.write_text("用 FIRST/FOLLOW 构造预测分析表。", encoding="utf-8")
     monkeypatch.setattr(
-        QFileDialog, "getOpenFileNames", staticmethod(lambda *a, **k: ([str(source)], ""))
+        QFileDialog,
+        "getOpenFileNames",
+        staticmethod(lambda *a, **k: ([str(source)], "")),
     )
     monkeypatch.setenv("FILEMIND_LLM_URL", "https://provider.invalid/v1/chat/completions")
     monkeypatch.setenv("FILEMIND_LLM_MODEL", "mock")
@@ -614,5 +620,78 @@ def test_pdf_result_opens_physical_page_and_reader_controls(app: QApplication, t
             QTest.qWait(20)
         assert not window.isVisible()
         assert reader.process is None
+    finally:
+        close_window(window)
+
+
+def test_desktop_saves_tags_and_displays_each_duplicate_path(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note, copy = tmp_path / "实验笔记.txt", tmp_path / "备份.txt"
+    note.write_text("记录语法分析实验步骤。", encoding="utf-8")
+    copy.write_bytes(note.read_bytes())
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileNames", staticmethod(lambda *a, **k: ([str(note), str(copy)], ""))
+    )
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    app.processEvents()
+
+    def edit_tags() -> None:
+        dialog = window.findChild(TagDialog)
+        if dialog is None:
+            return
+        try:
+            dialog.editor.setText("编译原理")
+            for action in dialog.findChildren(QPushButton, "SuggestedTag"):
+                if action.accessibleName() == "添加建议标签 实验":
+                    QTest.mouseClick(action, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(
+                dialog.buttons.button(QDialogButtonBox.StandardButton.Save),
+                Qt.MouseButton.LeftButton,
+            )
+        finally:
+            if dialog.isVisible():
+                dialog.reject()
+
+    try:
+        QTest.mouseClick(window.library_page.import_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        files = window.library_page.files
+        note_item = next(
+            files.item(row) for row in range(files.count()) if note.name in files.item(row).text()
+        )
+        QTest.mouseClick(
+            files.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=files.visualItemRect(note_item).center(),
+        )
+        assert window.tags_button.isVisible()
+        QTimer.singleShot(0, edit_tags)
+        QTest.mouseClick(window.tags_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        file = window.library_page.selected_file()
+        assert file is not None and store.file_tags(file.id) == ("编译原理", "实验")
+        assert "编译原理、实验" in window.detail_hint.text()
+
+        click_navigation(window, 2)
+        page = window.organize_page
+        page.tabs.setCurrentIndex(1)
+        QTest.mouseClick(page.scan_duplicates, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert not window.cancel_duplicate_scan.isVisible()
+        assert page.duplicates.count() == 2
+        shown_ids = set()
+        for row in range(2):
+            page.duplicates.setCurrentRow(row)
+            duplicate = page.selected_duplicate()
+            shown_ids.add(duplicate.id)
+            assert page.locate_duplicate.isEnabled()
+            assert str(window.library.path_for(duplicate)) in page.detail_text.toPlainText()
+            assert duplicate.sha256 in page.detail_text.toPlainText()
+        assert shown_ids == {record.id for record in store.files()}
     finally:
         close_window(window)

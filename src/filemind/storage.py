@@ -18,7 +18,7 @@ from filemind.documents import (
 )
 from filemind.text_index import TextChunk, catalog_terms
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 OFFICE_PARSER_VERSION = 1
 RECHUNKED_EXTENSIONS = (*WORD_EXTENSIONS, *SHEET_EXTENSIONS, *LEGACY_OFFICE_EXTENSIONS)
 _LIBRARY_SCHEMA = (
@@ -310,9 +310,31 @@ class LocalStore:
                 connection.execute(
                     "ALTER TABLE sections ADD COLUMN heading TEXT NOT NULL DEFAULT ''"
                 )
-            if schema_version < 5:
+            if schema_version < SCHEMA_VERSION:
+                old_tags = any(
+                    column[1] == "tag"
+                    for column in connection.execute("PRAGMA table_info(file_tags)")
+                )
+                if old_tags:
+                    connection.execute("ALTER TABLE file_tags RENAME TO legacy_file_tags")
                 for statement in _ORGANIZATION_SCHEMA:
                     connection.execute(statement)
+                if old_tags:
+                    rows = connection.execute(
+                        """SELECT file_id, tag FROM legacy_file_tags
+                        ORDER BY file_id, tag COLLATE NOCASE, tag"""
+                    )
+                    tags: dict[int, list[str]] = {}
+                    for file_id, tag in rows:
+                        tags.setdefault(file_id, []).append(tag)
+                    connection.executemany(
+                        "INSERT INTO file_tags(file_id, tags) VALUES (?, ?)",
+                        (
+                            (file_id, json.dumps(values, ensure_ascii=False))
+                            for file_id, values in tags.items()
+                        ),
+                    )
+                    connection.execute("DROP TABLE legacy_file_tags")
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             if not any(
                 row[1] == "identity" for row in connection.execute("PRAGMA table_info(files)")
@@ -545,8 +567,21 @@ class LocalStore:
                 for row in connection.execute("SELECT file_id, tags FROM file_tags")
             }
 
-    def save_tags(self, file_id: int, tags: tuple[str, ...]) -> None:
+    def file_tags(self, file_id: int) -> tuple[str, ...]:
         with self._session() as connection:
+            row = connection.execute(
+                "SELECT tags FROM file_tags WHERE file_id = ?", (file_id,)
+            ).fetchone()
+            return tuple(json.loads(row[0])) if row else ()
+
+    def save_tags(self, file_id: int, tags: tuple[str, ...]) -> bool:
+        with self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute("SELECT 1 FROM files WHERE id = ?", (file_id,)).fetchone()
+                is None
+            ):
+                return False
             if tags:
                 connection.execute(
                     "INSERT INTO file_tags VALUES (?, ?) ON CONFLICT(file_id) "
@@ -555,6 +590,7 @@ class LocalStore:
                 )
             else:
                 connection.execute("DELETE FROM file_tags WHERE file_id = ?", (file_id,))
+        return True
 
     def save_move_plan(self, plan: MovePlan, created_at: str) -> None:
         with self._session() as connection:

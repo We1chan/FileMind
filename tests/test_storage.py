@@ -6,7 +6,7 @@ import pytest
 
 from filemind.config import AppPaths
 from filemind.documents import Section
-from filemind.library import Library
+from filemind.library import FileAccessError, Library, suggested_tags
 from filemind.search import Search
 from filemind.storage import SCHEMA_VERSION, LocalStore, UnsupportedSchemaError
 from filemind.text_index import TextChunk
@@ -159,3 +159,49 @@ def test_version_four_library_keeps_file_ids_and_gains_organization(library: Lib
     plan = migrated.organizer.preview([passage.file.id])
     assert reopened.tags() == {passage.file.id: ("旧资料",)}
     assert reopened.move_plan(plan.id) == plan
+
+
+def test_migrates_legacy_tags_and_persists_by_file_id(library: Library, tmp_path: Path) -> None:
+    source = tmp_path / "课程资料"
+    source.mkdir()
+    note = source / "实验笔记.txt"
+    note.write_text("VersionFourCitationNeedle", encoding="utf-8")
+    source_id = library.link_directory(source)
+    file = library.store.files()[0]
+    passage = library.preview_file(file.id)
+    with closing(sqlite3.connect(library.paths.database)) as connection, connection:
+        connection.execute("DROP TABLE file_tags")
+        connection.execute(
+            """CREATE TABLE file_tags (
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                tag TEXT NOT NULL, PRIMARY KEY (file_id, tag)
+            )"""
+        )
+        connection.execute("INSERT INTO file_tags VALUES (?, ?)", (file.id, "原有标签"))
+        connection.execute("PRAGMA user_version = 5")
+
+    store = LocalStore(library.paths.database)
+    assert store.initialize().schema_version == SCHEMA_VERSION
+    migrated = Library(library.paths, store)
+    assert migrated.preview(passage.chunk_id, file.version) == passage
+    assert store.file_tags(file.id) == ("原有标签",)
+    assert suggested_tags(file) == ("文档", "实验", "笔记")
+    assert store.file_tags(file.id) == ("原有标签",)
+
+    migrated.set_file_tags(file.id, [" 课程 ", "", "CS", "cs"])
+    reopened = LocalStore(library.paths.database)
+    reopened.initialize()
+    assert reopened.file_tags(file.id) == ("课程", "CS")
+    assert migrated.preview(passage.chunk_id, file.version) == passage
+    assert note.read_text(encoding="utf-8") == "VersionFourCitationNeedle"
+
+    note.write_text("NewFileContent", encoding="utf-8")
+    migrated.retry(file.id)
+    assert reopened.file_tags(file.id) == ("课程", "CS")
+    migrated.set_file_tags(file.id, [])
+    assert reopened.file_tags(file.id) == ()
+    migrated.set_file_tags(file.id, ["实验"])
+    reopened.remove_source(source_id)
+    assert reopened.file_tags(file.id) == ()
+    with pytest.raises(FileAccessError, match="已从资料库移除"):
+        migrated.set_file_tags(file.id, ["课程"])
