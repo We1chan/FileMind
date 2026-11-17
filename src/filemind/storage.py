@@ -1,5 +1,6 @@
 """SQLite migrations, library records and versioned passages."""
 
+import hashlib
 import json
 import sqlite3
 from collections import deque
@@ -18,7 +19,7 @@ from filemind.documents import (
 )
 from filemind.text_index import TextChunk, catalog_terms
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 OFFICE_PARSER_VERSION = 1
 RECHUNKED_EXTENSIONS = (*WORD_EXTENSIONS, *SHEET_EXTENSIONS, *LEGACY_OFFICE_EXTENSIONS)
 _LIBRARY_SCHEMA = (
@@ -170,6 +171,86 @@ class MovePlan:
     id: str
     digest: str
     items: tuple[MoveItem, ...]
+
+
+def move_digest(items: tuple[MoveItem, ...]) -> str:
+    payload = [
+        (i.position, i.file_id, i.origin, i.destination, i.version, i.sha256, i.identity)
+        for i in items
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+
+def _migrate_move_plans(connection: sqlite3.Connection) -> None:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'move_plans'"
+    ).fetchone():
+        return
+    for plan_id, digest, created_at, plan_state in connection.execute(
+        "SELECT id, digest, created_at, state FROM move_plans ORDER BY rowid"
+    ):
+        rows = connection.execute(
+            """SELECT m.position, m.file_id, m.source, m.target, m.version, m.size,
+                m.sha256, m.identity, m.state, m.reason, f.id
+            FROM move_items m LEFT JOIN files f ON m.file_id = f.id
+            WHERE m.plan_id = ? ORDER BY m.position""",
+            (plan_id,),
+        ).fetchall()
+        steps = [tuple(row)[:8] for row in rows]
+        payload = json.dumps((plan_id, steps), separators=(",", ":"), ensure_ascii=False)
+        if not rows or any(row[-1] is None for row in rows):
+            continue
+        if hashlib.sha256(payload.encode("utf-8")).hexdigest() != digest:
+            continue
+        items = []
+        for (
+            position,
+            file_id,
+            origin,
+            target,
+            version,
+            _,
+            sha256,
+            identity,
+            state,
+            reason,
+            _,
+        ) in rows:
+            if state == "planned":
+                state = "pending" if plan_state == "preview" else "failed"
+                if state == "failed":
+                    reason = "操作中断，尚未执行。"
+            else:
+                state = {"skipped": "failed", "undo_conflict": "undo_failed"}.get(state, state)
+            items.append(
+                MoveItem(
+                    position, file_id, origin, target, version, sha256, identity, state, reason
+                )
+            )
+        connection.execute(
+            "INSERT INTO organization_plans VALUES (?, ?, ?)",
+            (plan_id, created_at, move_digest(tuple(items))),
+        )
+        connection.executemany(
+            """INSERT INTO organization_moves
+            (plan_id, position, file_id, origin, destination, version, sha256, identity, state, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                (
+                    plan_id,
+                    i.position,
+                    i.file_id,
+                    i.origin,
+                    i.destination,
+                    i.version,
+                    i.sha256,
+                    i.identity,
+                    i.state,
+                    i.reason,
+                )
+                for i in items
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +416,7 @@ class LocalStore:
                         ),
                     )
                     connection.execute("DROP TABLE legacy_file_tags")
+                _migrate_move_plans(connection)
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             if not any(
                 row[1] == "identity" for row in connection.execute("PRAGMA table_info(files)")
@@ -676,7 +758,7 @@ class LocalStore:
                     """UPDATE files SET relative_path = ?, path_key = ?, size = ?,
                         modified_ns = ?, changed_ns = ?, identity = ?
                     WHERE id = ? AND source_id IS NULL AND relative_path = ?
-                        AND version = ? AND sha256 = ?""",
+                        AND version = ? AND (sha256 = ? OR sha256 IS NULL)""",
                     (
                         str(relative),
                         key,

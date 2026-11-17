@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from filemind.documents import MAX_FILE_BYTES
 from filemind.library import DuplicateReport
 from filemind.organize import OrganizationSnapshot, archived, suggested_tag
 from filemind.storage import FileRecord, MovePlan
@@ -62,10 +63,11 @@ class OrganizePage(QWidget):
         self.file_summary = label("正在读取受管文件…", "Hint", wrap=True)
         self.preview = button("预览按类型整理", "PreviewOrganization")
         self.preview.setProperty("primary", True)
+        self.preview_folder = button("选择目标目录", "PreviewOrganizationFolder")
         files.addWidget(self.filter)
         files.addWidget(self.file_summary)
         files.addWidget(self.files, 1)
-        files.addLayout(_actions(self.preview))
+        files.addLayout(_actions(self.preview, self.preview_folder))
 
         duplicates = self._tab("重复文件")
         self.duplicates = _list("DuplicateFiles", "完全重复文件的位置")
@@ -129,6 +131,7 @@ class OrganizePage(QWidget):
         self.moves.currentItemChanged.connect(self.detail_changed)
         self.tabs.currentChanged.connect(self.detail_changed)
         self.preview.setEnabled(False)
+        self.preview_folder.setEnabled(False)
         self.show_plan(None)
 
     def _tab(self, title: str) -> QVBoxLayout:
@@ -177,7 +180,13 @@ class OrganizePage(QWidget):
                 tooltip = f"{file.name}\n{status}\n{file.relative_path}"
                 item = _add_item(self.files, f"{file.name}\n{status}", file)
                 item.setToolTip(tooltip + (f"\n标签  {tags}" if tags else ""))
-                if file.sha256 and file.identity and not archived(file) and not file.import_from:
+                if (
+                    file.identity
+                    and not file.import_from
+                    and file.status != "missing"
+                    and file.size is not None
+                    and file.size <= MAX_FILE_BYTES
+                ):
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     item.setCheckState(
                         Qt.CheckState.Checked if file.id in checked else Qt.CheckState.Unchecked
@@ -271,7 +280,12 @@ class OrganizePage(QWidget):
         self.detail_changed.emit()
 
     def _file_summary(self) -> None:
-        count = len(self.checked_files())
+        checked = [
+            item.data(ROLE)
+            for item in self._file_items()
+            if item.checkState() == Qt.CheckState.Checked
+        ]
+        count = len(checked)
         if not self.files.count():
             text = "在文件库导入副本后，就可以在这里添加标签或整理。"
         elif self.selected_file() is None:
@@ -281,7 +295,8 @@ class OrganizePage(QWidget):
         else:
             text = "勾选要移动的副本，或选择一行编辑标签。"
         self.file_summary.setText(text)
-        self.preview.setEnabled(count > 0)
+        self.preview.setEnabled(any(file.sha256 and not archived(file) for file in checked))
+        self.preview_folder.setEnabled(count > 0)
 
     def show_plan(self, plan: MovePlan | None) -> None:
         self.plan = plan

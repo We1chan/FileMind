@@ -1,8 +1,6 @@
 """Local tags, exact duplicate groups and journaled organization of managed copies."""
 
-import hashlib
 import hmac
-import json
 import os
 import re
 from collections.abc import Callable, Iterable
@@ -14,6 +12,7 @@ from uuid import uuid4
 
 from filemind.documents import (
     ARCHIVE_EXTENSIONS,
+    MAX_FILE_BYTES,
     SHEET_EXTENSIONS,
     SLIDE_EXTENSIONS,
     WORD_EXTENSIONS,
@@ -21,13 +20,16 @@ from filemind.documents import (
 from filemind.library import (
     FileAccessError,
     Library,
+    _continue,
     _fingerprint,
+    _hash_file,
     _key,
     _reason,
+    _require_directory,
     _stored_fingerprint,
 )
 from filemind.managed_move import locked_rename
-from filemind.storage import FileRecord, MoveItem, MovePlan, PlanSummary
+from filemind.storage import FileRecord, MoveItem, MovePlan, PlanSummary, move_digest
 
 ARCHIVE_ROOT = "整理"
 _GROUPS = (
@@ -48,12 +50,21 @@ def archived(file: FileRecord) -> bool:
     return Path(file.relative_path).parts[:2] == (ARCHIVE_ROOT, suggested_tag(file))
 
 
-def _digest(items: tuple[MoveItem, ...]) -> str:
-    payload = [
-        (i.position, i.file_id, i.origin, i.destination, i.version, i.sha256, i.identity)
-        for i in items
-    ]
-    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+def _relative_path(value: str, *, allow_root: bool = False) -> Path:
+    path = PureWindowsPath(value)
+    if (
+        path.anchor
+        or (not path.parts and not allow_root)
+        or any(
+            part == ".."
+            or part.endswith((" ", "."))
+            or _INVALID_NAME.search(part)
+            or PureWindowsPath(part).is_reserved()
+            for part in path.parts
+        )
+    ):
+        raise FileAccessError("请选择受管工作区内名称有效的相对路径。")
+    return Path(*path.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,31 +115,63 @@ class Organizer:
                 raise FileAccessError("请选择受管副本。")
             self.store.save_tags(file_id, tuple(tags.values()))
 
-    def preview(self, file_ids: Iterable[int]) -> MovePlan:
+    def preview(self, file_ids: Iterable[int], folder: str | None = None) -> MovePlan:
+        target_dir = _relative_path(folder, allow_root=True) if folder is not None else None
         with self.store.organization_lock:
+            if target_dir is not None:
+                try:
+                    _require_directory(self.workspace / target_dir)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    raise FileAccessError(_reason(error)) from error
             paths = self.store.source_files(None)
             candidates = {file.id: file for file in paths.values()}
             reserved = set(paths)
             unresolved = {item.file_id for _, item in self.store.inflight_moves()}
             items = []
-            for file_id in sorted(set(file_ids) - unresolved):
+            for file_id in sorted(set(file_ids)):
                 file = candidates.get(file_id)
                 if (
                     file is None
-                    or archived(file)
+                    or file_id in unresolved
+                    or (target_dir is None and (archived(file) or not file.sha256))
                     or not file.identity
-                    or not file.sha256
                     or file.import_from is not None
+                    or file.status == "missing"
                     or not self.library.metadata_current(file)
                 ):
+                    if target_dir is not None:
+                        raise FileAccessError("只能移动索引状态有效的受管文件。请刷新后重新选择。")
                     continue
-                folder = Path(ARCHIVE_ROOT) / suggested_tag(file)
-                relative = folder / file.name
+                digest = file.sha256
+                if target_dir is not None:
+                    source = self.library.path_for(file)
+                    try:
+                        info = self.library._file_info(file, source)
+                        if info.st_nlink != 1 or info.st_size > MAX_FILE_BYTES:
+                            raise FileAccessError("文件存在硬链接或超出受管副本大小限制。")
+                        if digest is None:
+                            if _fingerprint(info) != _stored_fingerprint(file):
+                                raise FileAccessError("文件状态已变更，请刷新索引后重新预览。")
+                            digest = _hash_file(source, info, _continue)
+                    except OSError as error:
+                        raise FileAccessError(_reason(error)) from error
+                if digest is None:
+                    continue
+                parent = (
+                    Path(ARCHIVE_ROOT) / suggested_tag(file) if target_dir is None else target_dir
+                )
+                relative = parent / file.name
                 if _key(relative) in reserved or os.path.lexists(self.workspace / relative):
-                    relative = folder / f"副本 {file.id}" / file.name
+                    if target_dir is not None:
+                        raise FileAccessError(
+                            f"目标位置已有同名文件或目录。\n{self.workspace / relative}"
+                        )
+                    relative = parent / f"副本 {file.id}" / file.name
                     number = 2
                     while _key(relative) in reserved or os.path.lexists(self.workspace / relative):
-                        relative = folder / f"副本 {file.id}-{number}" / file.name
+                        relative = parent / f"副本 {file.id}-{number}" / file.name
                         number += 1
                 reserved.add(_key(relative))
                 items.append(
@@ -138,7 +181,7 @@ class Organizer:
                         file.relative_path,
                         str(relative),
                         file.version,
-                        file.sha256,
+                        digest,
                         file.identity,
                     )
                 )
@@ -147,7 +190,7 @@ class Organizer:
                     "选中的文件没有可整理项。可刷新索引或选择尚未归档的受管副本。"
                 )
             ordered = tuple(items)
-            plan = MovePlan(uuid4().hex, _digest(ordered), ordered)
+            plan = MovePlan(uuid4().hex, move_digest(ordered), ordered)
             self.store.save_move_plan(
                 plan, datetime.now().astimezone().isoformat(timespec="seconds")
             )
@@ -161,7 +204,7 @@ class Organizer:
             if (
                 plan is None
                 or not hmac.compare_digest(plan.digest, digest)
-                or not hmac.compare_digest(plan.digest, _digest(plan.items))
+                or not hmac.compare_digest(plan.digest, move_digest(plan.items))
             ):
                 raise FileAccessError("整理计划已变更，请重新加载后核对。")
             if any(item.state in {"moving", "undoing"} for item in plan.items):
@@ -180,27 +223,9 @@ class Organizer:
             return self.store.move_plan(plan_id) or plan
 
     def _paths(self, item: MoveItem, undo: bool) -> tuple[Path, Path]:
-        origin, destination = Path(item.origin), Path(item.destination)
-        for path in (origin, destination):
-            if (
-                path.anchor
-                or not path.parts
-                or any(
-                    part == ".."
-                    or part.endswith((" ", "."))
-                    or _INVALID_NAME.search(part)
-                    or PureWindowsPath(part).is_reserved()
-                    for part in path.parts
-                )
-            ):
-                raise FileAccessError("计划路径超出受管工作区或包含无效文件名。")
-        if (
-            origin.name != destination.name
-            or _key(origin) == _key(destination)
-            or destination.parts[0] != ARCHIVE_ROOT
-            or len(destination.parts) < 3
-        ):
-            raise FileAccessError("计划的目标不符合归档规则。")
+        origin, destination = _relative_path(item.origin), _relative_path(item.destination)
+        if origin.name != destination.name or _key(origin) == _key(destination):
+            raise FileAccessError("计划中的文件名或目标位置无效。")
         return (destination, origin) if undo else (origin, destination)
 
     def _record(self, item: MoveItem, source: Path) -> FileRecord:
@@ -211,7 +236,7 @@ class Organizer:
             or file.import_from is not None
             or file.relative_path != str(source)
             or file.version != item.version
-            or file.sha256 != item.sha256
+            or (file.sha256 is not None and file.sha256 != item.sha256)
             or file.identity != item.identity
         ):
             raise FileAccessError("文件路径、内容或索引版本已变更，请核对资料库。")
@@ -278,12 +303,12 @@ class Organizer:
         undo = item.state == "undoing"
         try:
             plan = self.store.move_plan(plan_id)
-            if plan is None or plan.digest != _digest(plan.items):
+            if plan is None or plan.digest != move_digest(plan.items):
                 raise FileAccessError("计划摘要无法校验。")
             source, destination = self._paths(item, undo)
             file = self._record(item, source)
-            original = self._matching_path(file, source)
-            result = self._matching_path(file, destination)
+            original = self._matching_path(file, source, item.sha256)
+            result = self._matching_path(file, destination, item.sha256)
             if result and not original:
                 self.store.record_move(
                     plan_id,
@@ -312,13 +337,20 @@ class Organizer:
         )
         return False
 
-    def _matching_path(self, file: FileRecord, relative: Path) -> tuple[int, int, int, str] | None:
+    def _matching_path(
+        self, file: FileRecord, relative: Path, sha256: str
+    ) -> tuple[int, int, int, str] | None:
         path = self.workspace / relative
         try:
-            fingerprint = _fingerprint(self.library._file_info(file, path))
+            info = self.library._file_info(file, path)
         except FileNotFoundError:
             return None
-        candidate = replace(file, relative_path=str(relative))
-        if fingerprint[3] == file.identity and self.library.content_current(candidate):
+        fingerprint = _fingerprint(info)
+        candidate = replace(file, relative_path=str(relative), sha256=sha256)
+        if (
+            info.st_nlink == 1
+            and fingerprint[3] == file.identity
+            and self.library.content_current(candidate)
+        ):
             return fingerprint
         return None

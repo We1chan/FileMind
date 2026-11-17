@@ -620,6 +620,7 @@ class MainWindow(QMainWindow):
         organize.save_tags.clicked.connect(self._save_organization_tags)
         organize.tag_input.returnPressed.connect(self._save_organization_tags)
         organize.preview.clicked.connect(self._preview_organization)
+        organize.preview_folder.clicked.connect(lambda: self._preview_organization(custom=True))
         organize.history.currentIndexChanged.connect(self._show_organization_plan)
         organize.apply.clicked.connect(lambda: self._execute_organization(undo=False))
         organize.undo.clicked.connect(lambda: self._execute_organization(undo=True))
@@ -1154,15 +1155,22 @@ class MainWindow(QMainWindow):
 
         self._start("正在保存标签…", save, show, writes=True)
 
-    def _preview_organization(self) -> None:
+    def _preview_organization(self, *, custom: bool = False) -> None:
         page = self.organize_page
         selected = page.checked_files()
         if not selected:
             return
         organizer = self.library.organizer
+        folder = None
+        if custom:
+            folder, accepted = QInputDialog.getText(
+                self, "选择目标目录", r"输入工作区内的相对目录，例如 课程资料\编译原理。"
+            )
+            if not accepted:
+                return
 
         def preview(stop: Callable[[], bool]) -> OrganizationSnapshot:
-            plan = organizer.preview(selected)
+            plan = organizer.preview(selected, folder)
             return organizer.snapshot(plan.id, stop)
 
         def show(snapshot: OrganizationSnapshot) -> None:

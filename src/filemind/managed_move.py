@@ -124,6 +124,8 @@ def locked_rename(
             stack.callback(handle.Close)
             info = _inspect(source)
             _require_file(info)
+            if info.st_nlink != 1:
+                raise FileAccessError("受管文件存在硬链接，无法移动。")
             if _fingerprint(info) != fingerprint:
                 raise FileAccessError("文件状态已变更，请刷新索引后重新预览。")
             _check_digest(handle, info.st_size, sha256)

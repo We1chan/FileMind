@@ -1,5 +1,10 @@
+import hashlib
+import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -150,3 +155,90 @@ def test_plan_rejects_linked_target_directory(library: Library, tmp_path: Path) 
     assert "链接" in result.items[0].reason
     assert not list(outside.iterdir())
     assert library.path_for(file).read_bytes() == source.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows managed moves")
+def test_preview_custom_directory_and_undo_a_metadata_only_file(
+    library: Library, tmp_path: Path
+) -> None:
+    source = tmp_path / "课程.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("notes.txt", "archive content")
+    assert library.import_files([source]).count == 1
+    file = library.store.files()[0]
+    assert file.sha256 is None
+    organizer = library.organizer
+    for folder in ("..", r"课程\..\资料", r"C:\绝对路径", r"\\server\share", "NUL.txt", "目录."):
+        with pytest.raises(FileAccessError, match="相对路径"):
+            organizer.preview([file.id], folder)
+    assert not library.store.move_plans()
+
+    plan = organizer.preview([file.id], r"课程\资料")
+    target = library.paths.workspace / "课程" / "资料" / file.name
+    assert not target.parent.exists()
+    assert organizer.run(plan.id, plan.digest, lambda: False).items[0].state == "moved"
+    assert target.read_bytes() == source.read_bytes()
+    assert library.store.file(file.id).sha256 is None
+    assert organizer.run(plan.id, plan.digest, lambda: False, undo=True).items[0].state == "undone"
+    assert library.path_for(file).read_bytes() == source.read_bytes()
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows managed moves")
+def test_migrate_interrupted_legacy_move_and_recover(library: Library, tmp_path: Path) -> None:
+    source = tmp_path / "待整理.txt"
+    source.write_text("原文", encoding="utf-8")
+    library.import_files([source])
+    file = library.store.files()[0]
+    original = library.path_for(file)
+    destination = Path("自选目录") / file.name
+    target = library.paths.workspace / destination
+    target.parent.mkdir()
+    original.rename(target)
+
+    plan_id = "legacy-plan"
+    steps = (
+        1,
+        file.id,
+        file.relative_path,
+        str(destination),
+        file.version,
+        file.size,
+        file.sha256,
+        file.identity,
+    )
+    payload = json.dumps((plan_id, [steps]), separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    with closing(sqlite3.connect(library.paths.database)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE move_plans (id TEXT PRIMARY KEY, digest TEXT, created_at TEXT, state TEXT)"
+        )
+        connection.execute(
+            """CREATE TABLE move_items (
+                plan_id TEXT, position INTEGER, file_id INTEGER, source TEXT, target TEXT,
+                version INTEGER, size INTEGER, sha256 TEXT, identity TEXT, state TEXT, reason TEXT
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO move_plans VALUES (?, ?, '2026-11-18T00:00:00', 'running')",
+            (plan_id, digest),
+        )
+        connection.execute(
+            "INSERT INTO move_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'moving', '')",
+            (plan_id, *steps),
+        )
+        connection.execute("PRAGMA user_version = 6")
+
+    store = LocalStore(library.paths.database)
+    store.initialize()
+    store.initialize()
+    assert store.move_plan(plan_id).items[0].state == "moving"
+    reopened = Library(library.paths, store)
+    reopened.refresh_managed(lambda: False)
+    recovered = store.move_plan(plan_id)
+    assert recovered.items[0].state == "moved"
+    assert store.file(file.id).relative_path == str(destination)
+    assert reopened.preview_file(file.id).text == "原文"
+    undone = reopened.organizer.run(plan_id, recovered.digest, lambda: False, undo=True)
+    assert undone.items[0].state == "undone"
+    assert original.read_bytes() == source.read_bytes()

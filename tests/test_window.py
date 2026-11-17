@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -693,5 +694,20 @@ def test_desktop_saves_tags_and_displays_each_duplicate_path(
             assert str(window.library.path_for(duplicate)) in page.detail_text.toPlainText()
             assert duplicate.sha256 in page.detail_text.toPlainText()
         assert shown_ids == {record.id for record in store.files()}
+
+        page.tabs.setCurrentIndex(0)
+        page.files.setCurrentRow(0)
+        QTest.keyClick(page.files, Qt.Key.Key_Space)
+        assert page.preview_folder.isEnabled()
+        monkeypatch.setattr(
+            QInputDialog, "getText", staticmethod(lambda *args: (r"课程资料\实验", True))
+        )
+        QTest.mouseClick(page.preview_folder, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.tabs.currentIndex() == 2
+        planned = page.plan.items[0]
+        assert Path(planned.destination).parent == Path("课程资料") / "实验"
+        assert (paths.workspace / planned.origin).is_file()
+        assert not (paths.workspace / planned.destination).exists()
     finally:
         close_window(window)
