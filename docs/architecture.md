@@ -34,13 +34,14 @@ flowchart LR
 | `filemind.organize` 和 `filemind.managed_move` | 标签建议、重复分组、整理计划、逐项移动和撤销，以及中断恢复 |
 | `filemind.documents` 和 `filemind.text_index` | 格式解析、位置与原文保留、WordPiece 分块及 jieba 分词 |
 | `filemind.ocr` | 在隔离解析进程内光栅化扫描页，用本地中英文模型识别文字 |
+| `filemind.image_labels` | 校验图片分类模型，在 CPU 上为图片生成常见物体标签 |
 | `filemind.continuous` | 监听目录、合并变更、分批补建内容和向量 |
 | `filemind.file_metadata` 和 `filemind.windows` | 压缩包目录、EXE 版本资源、Windows 目录解析和登录启动 |
 | `filemind.storage` | 数据库迁移、资料库状态、原文、FTS5 和向量 |
 | `filemind.search` 和 `filemind.embeddings` | 文件级 BM25、余弦相似度和 RRF 排序 |
 | `filemind.qa` | 限定证据、调用问答服务并核验引用 |
 
-SQLite 结构版本 8 迁移早期逐行存储的文件标签和可校验的整理记录，保留文件 ID 和已有引用。每个数据目录由一个桌面进程管理。SQLite 使用 WAL 支持扫描时读索引。交互文件写入与后台目录索引共享调度。向量按不可复用的文本块 ID 写入，文件内容更新后旧块的向量写入自动跳过。源码环境的资料库、权重和临时文件位于仓库的 `data/`。
+SQLite 结构版本 9 添加画面标签与相应词项索引，保留文件 ID 和已有引用。每个数据目录由一个桌面进程管理。SQLite 使用 WAL 支持扫描时读索引。交互文件写入与后台目录索引共享调度。向量按不可复用的文本块 ID 写入，文件内容更新后旧块的向量写入自动跳过。源码环境的资料库、权重和临时文件位于仓库的 `data/`。
 
 ## 文件与索引
 
@@ -50,6 +51,7 @@ SQLite 结构版本 8 迁移早期逐行存储的文件标签和可校验的整�
 - 文件、来源或索引状态提交后递增进程内目录版本。窗口比较版本后按需在独立线程载入分页、计数和任务状态，向量写入不触发目录刷新。文件名筛选合并连续输入并丢弃过时的查询结果。页面偏好也通过后台线程写入。
 - 正文和导入副本上限 32 MiB。PDF、图片和现代 Office 在批次内复用独立解析子进程，每个进程最多处理 32 份快照。PDF 和图片解析时限为 75 秒，其他文档为 25 秒。批处理输出上限为 64 MiB，超时或通信失败后回收进程。旧版 Word 和 PowerPoint 继续单文件启动 Windows 文档筛选器。Office 部件总解压上限 128 MiB，单个 XML 上限 8 MiB。PDF 和 PPTX 最多 1000 页或张，提取文本最多 200 万字符。跳过应用数据目录、链接、重解析点和常见敏感配置名称。
 - OCR 使用依赖内的 RapidOCR ONNX 模型在 CPU 执行。图片最多解码 2400 万像素，识别时最长边限制在 2000 像素。PDF 先提取文字层，再用 PDFium 渲染有页面内容但无可提取文字的页面。PDF 解析开始 55 秒后停止提交新的 OCR 页面，保留原有文字层和已识别页，并记录未完成页数。OCR 位置标记跟随检索和问答引用，索引保存识别后的文本。
+- 安装图片模型后，隔离解析进程使用单线程 CPU 执行 MobileNetV3-Small。新图片与 OCR 共用解码结果，旧图片仅补缺失的画面标签。标签使用文件 ID、内容版本和哈希校验后入库，模型或文件版本变化时更新。关键词和混合检索通过单独的标签词项索引找图，问答证据仍限定为正文与 OCR 摘录。模型源和转换文件采用固定版本。 [timm 模型说明](https://huggingface.co/timm/mobilenetv3_small_100.lamb_in1k) · [ONNX 转换](https://huggingface.co/onnx-community/mobilenetv3_small_100.lamb_in1k/tree/b1a19675d33130739e56503b5bfd6534a0f9e01d)
 - ZIP、7Z、RAR 和 TAR 等只读取目录条目，上限为 1000 项或 128 KiB。EXE 使用 Windows 版本资源。它们可以做关键词与名称检索，问答的证据范围限文档正文。
 - 原文按 PDF 物理页、PPTX 幻灯片、Word 段落与表格、Excel 行和文本行保存。Word 相邻短段、短表格单元及相邻 Excel 行可合并，引用保留相应范围。使用 BGE 的 WordPiece 词表切为最多 384 token 的块并保留原文偏移。改用新版 Office 分块的文件在生成向量时加入文件名与已有标题。FTS5 单独保存分词后的术语，`FIRST/FOLLOW`、`B+`、`C++` 和扩展名以完整词项匹配。
 

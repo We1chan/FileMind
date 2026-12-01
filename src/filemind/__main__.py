@@ -16,8 +16,10 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from filemind import __version__
 from filemind.config import AppPaths
-from filemind.embeddings import ModelError, install_model
+from filemind.embeddings import install_model
+from filemind.image_labels import install_image_model
 from filemind.library import FileAccessError, Library
+from filemind.model_files import ModelError
 from filemind.storage import LocalStore, StorageStatus, UnsupportedSchemaError
 from filemind.ui.window import MainWindow
 from filemind.windows import common_locations, set_startup
@@ -57,6 +59,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions.add_argument("--check", action="store_true", help="检查本地存储和 FTS5 并退出")
     actions.add_argument("--install-model", action="store_true", help="下载并校验本地 BGE 权重")
     actions.add_argument(
+        "--install-image-model", action="store_true", help="下载并校验本地图片分类模型"
+    )
+    actions.add_argument(
         "--add-common-locations", action="store_true", help="关联文档、下载和 D 盘"
     )
     actions.add_argument("--enable-startup", action="store_true", help="登录 Windows 时从托盘启动")
@@ -74,13 +79,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return report_startup_error(None, str(error))
         return 0
 
-    if args.install_model:
+    if args.install_model or args.install_image_model:
+        name = "本地图片分类模型" if args.install_image_model else "本地 BGE 权重"
         try:
             paths = AppPaths.resolve(args.data_dir)
-            install_model(paths.model)
+            if args.install_image_model:
+                install_image_model(paths.image_model)
+                model = paths.image_model
+            else:
+                install_model(paths.model)
+                model = paths.model
         except (OSError, ModelError) as error:
-            return report_startup_error(None, f"无法安装本地 BGE 权重。{error}")
-        print(f"本地 BGE 权重已就绪：{paths.model}")
+            return report_startup_error(None, f"无法安装{name}。{error}")
+        print(f"{name}已就绪：{model}")
         return 0
 
     try:

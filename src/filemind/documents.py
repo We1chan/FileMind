@@ -55,6 +55,8 @@ PARSER_BATCH_SIZE = 32
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 _REQUEST = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
+_LABEL_REQUEST = "--label"
+_IMAGE_MODEL_ENV = "FILEMIND_PARSER_IMAGE_MODEL"
 _BATCH_EXTENSIONS = frozenset(
     (*OCR_EXTENSIONS, *WORD_EXTENSIONS, *SLIDE_EXTENSIONS, *SHEET_EXTENSIONS)
 )
@@ -77,6 +79,7 @@ class Section:
 class ParsedDocument:
     sections: list[Section]
     notice: str = ""
+    image_labels: tuple[str, ...] | None = None
 
 
 def file_extension(path: Path) -> str:
@@ -91,10 +94,15 @@ def _parser_command(argument: str) -> list[str]:
     return [str(executable), "-m", "filemind.documents", argument]
 
 
-def _parser_environment(temp_dir: Path) -> dict[str, str]:
+def _parser_environment(temp_dir: Path, image_model: Path | None = None) -> dict[str, str]:
     temp_dir.mkdir(parents=True, exist_ok=True)
     directory = str(temp_dir)
-    return dict(os.environ, TMP=directory, TEMP=directory, TMPDIR=directory)
+    environment = dict(os.environ, TMP=directory, TEMP=directory, TMPDIR=directory)
+    if image_model is None:
+        environment.pop(_IMAGE_MODEL_ENV, None)
+    else:
+        environment[_IMAGE_MODEL_ENV] = str(image_model)
+    return environment
 
 
 def _parse_timeout(extension: str) -> int:
@@ -129,8 +137,11 @@ def _decode_result(payload: bytes) -> ParsedDocument:
     result = json.loads(payload)
     if "error" in result:
         raise DocumentError(result["error"])
+    labels = result.get("image_labels")
     return ParsedDocument(
-        [Section(**item) for item in result["sections"]], result.get("notice", "")
+        [Section(**item) for item in result["sections"]],
+        result.get("notice", ""),
+        None if labels is None else tuple(labels),
     )
 
 
@@ -144,8 +155,9 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
 class DocumentParser:
     """Reuse an isolated process for PDFs, images and modern Office snapshots."""
 
-    def __init__(self, temp_dir: Path) -> None:
+    def __init__(self, temp_dir: Path, *, image_model: Path | None = None) -> None:
         self.temp_dir = temp_dir
+        self.image_model = image_model
         self._process: subprocess.Popen[bytes] | None = None
         self._remaining = 0
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FileMind parser")
@@ -153,6 +165,12 @@ class DocumentParser:
     def parse(self, data: bytes, extension: str) -> ParsedDocument:
         if extension not in _BATCH_EXTENSIONS:
             return parse_document(data, extension, temp_dir=self.temp_dir)
+        return self._parse_batch(data, extension)
+
+    def label_image(self, data: bytes) -> ParsedDocument:
+        return self._parse_batch(data, _LABEL_REQUEST)
+
+    def _parse_batch(self, data: bytes, extension: str) -> ParsedDocument:
         if len(data) > MAX_FILE_BYTES:
             raise DocumentError("文件超过 32 MiB。")
         if self._process is None or self._remaining == 0 or self._process.poll() is not None:
@@ -162,7 +180,7 @@ class DocumentParser:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                env=_parser_environment(self.temp_dir),
+                env=_parser_environment(self.temp_dir, self.image_model),
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             self._remaining = PARSER_BATCH_SIZE
@@ -306,14 +324,35 @@ def _pdf_document(data: bytes) -> ParsedDocument:
     return ParsedDocument(sections, notice)
 
 
-def _image_document(data: bytes) -> ParsedDocument:
-    from filemind.ocr import OcrError, image_text
+def _image_document(data: bytes, *, labels_only: bool = False) -> ParsedDocument:
+    from filemind.ocr import OcrError, decode_image, recognize_image
 
     try:
-        text = image_text(data)
+        image = decode_image(data)
     except OcrError as error:
         raise DocumentError(str(error)) from error
-    return ParsedDocument(_collect(iter((Section(f"图片{OCR_LOCATION_SUFFIX}", text),))))
+
+    labels = None
+    notice = ""
+    if model := os.environ.get(_IMAGE_MODEL_ENV):
+        from filemind.image_labels import classify_image
+        from filemind.model_files import ModelError
+
+        try:
+            labels = classify_image(image, Path(model))
+        except ModelError as error:
+            notice = str(error)
+    if labels_only:
+        return ParsedDocument([], notice, labels)
+
+    try:
+        text = recognize_image(image)
+    except OcrError as error:
+        if labels is None:
+            raise DocumentError(str(error)) from error
+        return ParsedDocument([], str(error), labels)
+    sections = _collect(iter((Section(f"图片{OCR_LOCATION_SUFFIX}", text),)))
+    return ParsedDocument(sections, notice, labels)
 
 
 def _xml(archive: ZipFile, part: str) -> Element:
@@ -590,6 +629,8 @@ def _parse_result(data: bytes, extension: str) -> dict:
             return asdict(_pdf_document(data))
         if extension in IMAGE_EXTENSIONS:
             return asdict(_image_document(data))
+        if extension == _LABEL_REQUEST:
+            return asdict(_image_document(data, labels_only=True))
         if extension in SHEET_EXTENSIONS:
             sections = _sheet_sections(data)
         elif extension in LEGACY_OFFICE_EXTENSIONS:
@@ -619,7 +660,7 @@ def _serve_batch(source: BinaryIO, sink: BinaryIO) -> None:
         if not 1 <= extension_size <= 8 or data_size > MAX_FILE_BYTES:
             raise ValueError("Invalid parser request")
         extension = _read_exact(source, extension_size).decode("ascii")
-        if extension not in _BATCH_EXTENSIONS:
+        if extension not in _BATCH_EXTENSIONS and extension != _LABEL_REQUEST:
             raise ValueError("Invalid parser extension")
         data = _read_exact(source, data_size)
         result = bytearray()

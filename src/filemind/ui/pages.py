@@ -613,9 +613,14 @@ class SearchPage(QWidget):
                 passage = hit.passages[0]
                 self._show_citation(Citation(passage, passage.text.strip()[:130]), copies=copies)
             else:
+                detail = (
+                    f"画面标签 · {hit.file.image_labels}"
+                    if hit.file.image_labels
+                    else f"{file_origin(hit.file)} · {hit.file.relative_path}"
+                )
                 _add_item(
                     self.results,
-                    f"{hit.file.name}{copies}\n{file_origin(hit.file)} · {hit.file.relative_path}",
+                    f"{hit.file.name}{copies}\n{detail}",
                     hit.file,
                 )
 
@@ -658,10 +663,12 @@ class SettingsPage(QWidget):
         grid = QGridLayout()
         grid.setColumnStretch(1, 1)
         self.model_status = label("", "Value", wrap=True)
+        self.image_model_status = label("", "Value", wrap=True)
         rows = (
             ("数据库", label(f"结构版本 {status.schema_version}", "Value")),
             ("SQLite FTS5", label("可用" if status.fts5_available else "不可用", "Value")),
             ("语义检索", self.model_status),
+            ("画面标签", self.image_model_status),
         )
         for row, (key, value) in enumerate(rows):
             grid.addWidget(label(key, "Hint"), row, 0)

@@ -44,6 +44,10 @@ class AppPaths:
         return self.root / "models" / "bge-small-zh-v1.5.onnx"
 
     @property
+    def image_model(self) -> Path:
+        return self.root / "models" / "mobilenetv3-small.onnx"
+
+    @property
     def temporary(self) -> Path:
         return self.root / "tmp"
 

@@ -17,9 +17,10 @@ from filemind.documents import (
     Section,
     file_extension,
 )
-from filemind.text_index import TextChunk, catalog_terms
+from filemind.image_labels import image_label_keywords
+from filemind.text_index import TextChunk, catalog_terms, significant_terms
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 OFFICE_PARSER_VERSION = 1
 RECHUNKED_EXTENSIONS = (*WORD_EXTENSIONS, *SHEET_EXTENSIONS, *LEGACY_OFFICE_EXTENSIONS)
 _LIBRARY_SCHEMA = (
@@ -141,6 +142,8 @@ class FileRecord:
     changed_ns: int | None
     identity: str | None = None
     parser_version: int = 0
+    image_label_version: int = 0
+    image_labels: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,7 +394,7 @@ class LocalStore:
                 connection.execute(
                     "ALTER TABLE sections ADD COLUMN heading TEXT NOT NULL DEFAULT ''"
                 )
-            if schema_version < SCHEMA_VERSION:
+            if schema_version < 8:
                 old_tags = any(
                     column[1] == "tag"
                     for column in connection.execute("PRAGMA table_info(file_tags)")
@@ -417,6 +420,27 @@ class LocalStore:
                     )
                     connection.execute("DROP TABLE legacy_file_tags")
                 _migrate_move_plans(connection)
+            if schema_version < 9:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(files)")}
+                if "image_label_version" not in columns:
+                    connection.execute(
+                        "ALTER TABLE files ADD COLUMN image_label_version INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "image_labels" not in columns:
+                    connection.execute(
+                        "ALTER TABLE files ADD COLUMN image_labels TEXT NOT NULL DEFAULT ''"
+                    )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS image_label_terms (
+                        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        term TEXT NOT NULL,
+                        PRIMARY KEY (term, file_id)
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS image_label_terms_by_file ON image_label_terms(file_id)"
+                )
+            if schema_version < SCHEMA_VERSION:
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             if not any(
                 row[1] == "identity" for row in connection.execute("PRAGMA table_info(files)")
@@ -866,10 +890,11 @@ class LocalStore:
         changes = _VectorChanges()
         with self._session(catalog_change=True, vector_changes=changes) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            changes.deleted = self._delete_sections(connection, file_id)
+            changes.deleted = self._clear_content_index(connection, file_id)
             connection.execute(
                 """UPDATE files SET status = ?, reason = ?, sha256 = NULL, size = NULL,
-                modified_ns = NULL, changed_ns = NULL, identity = NULL WHERE id = ?""",
+                modified_ns = NULL, changed_ns = NULL, identity = NULL,
+                image_label_version = 0, image_labels = '' WHERE id = ?""",
                 (status, reason, file_id),
             )
 
@@ -891,12 +916,12 @@ class LocalStore:
         changes = _VectorChanges()
         with self._session(catalog_change=True, vector_changes=changes) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            changes.deleted = self._delete_sections(connection, file_id)
+            changes.deleted = self._clear_content_index(connection, file_id)
             return connection.execute(
                 """UPDATE files SET
                 version = version + (sha256 IS NOT ? OR ? IS NULL OR parser_version != ?),
                 sha256 = ?, parser_version = ?, size = ?, modified_ns = ?, changed_ns = ?,
-                identity = ?, status = 'pending', reason = ''
+                identity = ?, status = 'pending', reason = '', image_label_version = 0, image_labels = ''
                 WHERE id = ? RETURNING version""",
                 (sha256, sha256, parser_version, sha256, parser_version, *fingerprint, file_id),
             ).fetchone()[0]
@@ -938,6 +963,23 @@ class LocalStore:
             )
             if updated.rowcount:
                 self._write_sections(connection, file_id, name_terms, sections)
+
+    def save_image_labels(
+        self, file_id: int, version: int, sha256: str, label_version: int, labels: tuple[str, ...]
+    ) -> None:
+        terms = significant_terms(image_label_keywords(labels)) if labels else ()
+        with self._session(catalog_change=True) as connection:
+            updated = connection.execute(
+                """UPDATE files SET image_label_version = ?, image_labels = ?
+                WHERE id = ? AND version = ? AND sha256 = ? AND status IN ('ready', 'cataloged')""",
+                (label_version, "、".join(labels), file_id, version, sha256),
+            )
+            if updated.rowcount:
+                connection.execute("DELETE FROM image_label_terms WHERE file_id = ?", (file_id,))
+                connection.executemany(
+                    "INSERT INTO image_label_terms(term, file_id) VALUES (?, ?)",
+                    ((term, file_id) for term in terms),
+                )
 
     def _write_sections(
         self,
@@ -985,7 +1027,7 @@ class LocalStore:
             is not None
         )
 
-    def _delete_sections(self, connection: sqlite3.Connection, file_id: int) -> bool:
+    def _clear_content_index(self, connection: sqlite3.Connection, file_id: int) -> bool:
         had_vectors = self._has_vectors(connection, "?", (file_id,))
         if self.fts5_available:
             connection.execute(
@@ -997,6 +1039,7 @@ class LocalStore:
         else:
             connection.execute("INSERT OR IGNORE INTO preferences VALUES ('fts5_dirty', '1')")
         connection.execute("DELETE FROM sections WHERE file_id = ?", (file_id,))
+        connection.execute("DELETE FROM image_label_terms WHERE file_id = ?", (file_id,))
         return had_vectors
 
     def passage(self, chunk_id: int, version: int) -> Passage | None:
@@ -1076,6 +1119,29 @@ class LocalStore:
                     (query, *parameters, budget),
                 )
             ]
+
+    def image_label_ranks(
+        self, terms: tuple[str, ...], scope: SearchScope, budget: int = 600
+    ) -> list[int]:
+        if scope.content_only or not terms:
+            return []
+        clause, parameters = scope.clause()
+        placeholders = ",".join("?" for _ in terms)
+        with self._session() as connection:
+            try:
+                rows = connection.execute(
+                    f"""SELECT f.id FROM image_label_terms labels
+                    JOIN files f ON f.id = labels.file_id
+                    WHERE labels.term IN ({placeholders}) AND {clause}
+                    GROUP BY f.id ORDER BY count(*) DESC, f.id LIMIT ?""",
+                    (*terms, *parameters, budget),
+                )
+            except sqlite3.OperationalError as error:
+                # A read-only evaluation can open a pre-v9 library before migration.
+                if str(error) == "no such table: image_label_terms":
+                    return []
+                raise
+            return [row[0] for row in rows]
 
     def filename_ranks(self, query: str, scope: SearchScope, limit: int) -> list[int]:
         clause, parameters = scope.clause(catalog=True)

@@ -46,7 +46,7 @@ def _engine():
         raise OcrError("无法加载本地 OCR，请检查项目依赖。") from error
 
 
-def _recognize(image: Image.Image) -> str:
+def recognize_image(image: Image.Image) -> str:
     try:
         result = _engine()(image)
     except OcrError:
@@ -56,7 +56,7 @@ def _recognize(image: Image.Image) -> str:
     return "\n".join(line.strip() for line in (result.txts or ()) if line.strip())
 
 
-def image_text(data: bytes) -> str:
+def decode_image(data: bytes) -> Image.Image:
     try:
         with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as source:
             if source.width * source.height > _MAX_IMAGE_PIXELS:
@@ -71,7 +71,7 @@ def image_text(data: bytes) -> str:
         raise OcrError("图片超过 2400 万像素的 OCR 上限。") from error
     except (OSError, SyntaxError, ValueError) as error:
         raise OcrError("无法解码图片。请检查格式及完整性。") from error
-    return _recognize(background)
+    return background
 
 
 def pdf_text(data: bytes, pages: list[int], deadline: float) -> tuple[dict[int, str], str]:
@@ -93,7 +93,7 @@ def pdf_text(data: bytes, pages: list[int], deadline: float) -> tuple[dict[int, 
                             continue
                         scale = min(3.0, _RENDER_SIDE / max(width, height))
                         with closing(page.render(scale=scale)) as bitmap:
-                            text = _recognize(bitmap.to_pil())
+                            text = recognize_image(bitmap.to_pil())
                 except PdfiumError:
                     continue
                 if text:

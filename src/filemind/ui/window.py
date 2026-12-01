@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 from filemind.config import AppPaths
 from filemind.continuous import ContinuousIndex
 from filemind.documents import EXTENSIONS, OCR_LOCATION_SUFFIX
+from filemind.image_labels import image_model_installed
 from filemind.library import DuplicateReport, FileAccessError, ImportReport, Library, suggested_tags
 from filemind.organize import OrganizationSnapshot
 from filemind.qa import Questions, RemoteSettings
@@ -213,6 +214,11 @@ class MainWindow(QMainWindow):
         self.search_page = SearchPage()
         self.organize_page = OrganizePage()
         self.settings_page = SettingsPage(storage_status, paths.root, self.remote)
+        self.settings_page.image_model_status.setText(
+            "已启用 · MobileNetV3-Small · CPU"
+            if image_model_installed(paths.image_model)
+            else "未启用 · 缺少本地图片分类模型"
+        )
         self.settings_page.startup.setVisible(startup_allowed)
         self.settings_page.startup.setChecked(startup_allowed and starts_with_windows())
         self.settings_page.pause.setVisible(self.monitor is not None)
@@ -1109,6 +1115,7 @@ class MainWindow(QMainWindow):
             STATUS[file.status],
             file.reason,
             "标签\n" + "、".join(tags) if tags else "",
+            "画面标签\n" + file.image_labels if file.image_labels else "",
             "文件路径",
         )
         self.detail_hint.setText("\n\n".join(filter(None, parts)))
@@ -1260,6 +1267,9 @@ class MainWindow(QMainWindow):
 
     def _preview_file(self) -> None:
         file = self.library_page.selected_file()
+        if file is not None and file.image_labels and file.status == "cataloged":
+            self._display_file(file)
+            return
         if file is not None and file.status in {"ready", "cataloged"}:
             self._start(
                 "正在核对原文…",
@@ -1338,9 +1348,10 @@ class MainWindow(QMainWindow):
             return
         is_ocr = passage.location.endswith(OCR_LOCATION_SUFFIX)
         self.detail_title.setText("OCR 识别文本" if is_ocr else "原文预览")
-        self.detail_hint.setText(
-            f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
-        )
+        details = f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
+        if passage.file.image_labels:
+            details += f"\n画面标签 · {passage.file.image_labels}"
+        self.detail_hint.setText(details)
         self.detail_placeholder.hide()
         self.detail_value.hide()
         self.tags_button.hide()

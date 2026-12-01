@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import heapq
 import logging
 import os
-import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
@@ -14,8 +12,8 @@ from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
-from urllib.request import urlopen
 
+from filemind.model_files import ModelError, install_model_file, verified_bytes
 from filemind.storage import LocalStore, SearchScope
 from filemind.text_index import MAX_MODEL_TOKENS, bge_tokenizer
 
@@ -42,10 +40,6 @@ _QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 _DISABLED = "语义检索未启用"
 
 
-class ModelError(RuntimeError):
-    """Local weights or inference could not be used."""
-
-
 @dataclass(frozen=True, slots=True)
 class _VectorBlock:
     files: tuple[int, ...]
@@ -54,42 +48,14 @@ class _VectorBlock:
 
 
 def install_model(destination: Path) -> None:
-    if destination.is_file() and destination.stat().st_size == MODEL_BYTES:
-        with destination.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == MODEL_SHA256:
-                return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=destination.parent, suffix=".part", delete=False
-        ) as out:
-            temporary = Path(out.name)
-            with urlopen(MODEL_URL, timeout=30) as response:
-                remaining = MODEL_BYTES
-                digest = hashlib.sha256()
-                while chunk := response.read(min(remaining + 1, 1024 * 1024)):
-                    remaining -= len(chunk)
-                    if remaining < 0:
-                        raise ModelError("权重下载大小与预期不符。")
-                    digest.update(chunk)
-                    out.write(chunk)
-                if remaining or digest.hexdigest() != MODEL_SHA256:
-                    raise ModelError("权重下载未通过 SHA-256 校验。")
-        temporary.replace(destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    install_model_file(destination, MODEL_URL, MODEL_BYTES, MODEL_SHA256)
 
 
 class BgeModel:
     def __init__(self, path: Path) -> None:
         import onnxruntime as ort
 
-        with path.open("rb") as stream:
-            model = stream.read(MODEL_BYTES + 1)
-        if len(model) != MODEL_BYTES or hashlib.sha256(model).hexdigest() != MODEL_SHA256:
-            raise ModelError("权重文件未通过 SHA-256 校验。请重新安装模型。")
+        model = verified_bytes(path, MODEL_BYTES, MODEL_SHA256)
         self._lock = Lock()
         if (
             GPU_PROVIDER in ort.get_available_providers()

@@ -31,6 +31,7 @@ from filemind.documents import (
     file_extension,
 )
 from filemind.file_metadata import file_metadata
+from filemind.image_labels import IMAGE_LABEL_VERSION, image_model_installed
 from filemind.storage import (
     OFFICE_PARSER_VERSION,
     RECHUNKED_EXTENSIONS,
@@ -241,6 +242,13 @@ class Library:
             map(Path, json.loads(store.get_preference(_EXCLUSIONS) or "[]"))
         )
 
+    def _document_parser(self) -> DocumentParser:
+        image_model = self.paths.image_model
+        return DocumentParser(
+            self.paths.temporary,
+            image_model=image_model if image_model_installed(image_model) else None,
+        )
+
     @cached_property
     def organizer(self) -> "Organizer":
         from filemind.organize import Organizer
@@ -391,7 +399,7 @@ class Library:
         count = 0
         skipped = []
         _require_directory(self.paths.workspace)
-        with closing(DocumentParser(self.paths.temporary)) as parser:
+        with closing(self._document_parser()) as parser:
             for path in paths:
                 if cancelled():
                     break
@@ -472,7 +480,7 @@ class Library:
     def refresh_managed(self, cancelled: Callable[[], bool], *, verify: bool = False) -> None:
         _require_directory(self.paths.workspace)
         unresolved = self.organizer.recover()
-        with closing(DocumentParser(self.paths.temporary)) as parser:
+        with closing(self._document_parser()) as parser:
             for file in self.store.source_files(None).values():
                 if cancelled():
                     return
@@ -575,7 +583,7 @@ class Library:
             self.store.update_source(
                 source.id, "indexing", f"发现 {len(found)} 个文件，正在补建内容索引。"
             )
-            with closing(DocumentParser(self.paths.temporary)) as parser:
+            with closing(self._document_parser()) as parser:
                 for key in found:
                     if cancelled():
                         self.store.update_source(
@@ -608,7 +616,7 @@ class Library:
         except (OSError, FileAccessError):
             self.store.update_source(source.id, "failed", "关联目录暂不可访问。")
             return
-        with closing(DocumentParser(self.paths.temporary)) as parser:
+        with closing(self._document_parser()) as parser:
             for path in changed:
                 if cancelled():
                     return
@@ -640,7 +648,7 @@ class Library:
     def index_registered(self, source: Source) -> Generator[None]:
         warning = False
         after = 0
-        with closing(DocumentParser(self.paths.temporary)) as parser:
+        with closing(self._document_parser()) as parser:
             while batch := self.store.source_batch(source.id, after):
                 for file in batch:
                     warning = not self._index(file, parser, missing_allowed=False) or warning
@@ -658,8 +666,38 @@ class Library:
             if file.source_id is None and file_id in self.organizer.recover():
                 raise FileAccessError("此文件在中断的整理计划中，请先核对其路径。")
             file = self.store.file(file_id) or file
-            with closing(DocumentParser(self.paths.temporary)) as parser:
+            with closing(self._document_parser()) as parser:
                 self._index(file, parser, force=True, missing_allowed=file.source_id is None)
+
+    def _backfill_image_labels(
+        self,
+        file: FileRecord,
+        parser: DocumentParser,
+        path: Path,
+        info: os.stat_result,
+        data: bytes | None = None,
+    ) -> None:
+        if (
+            file.extension not in IMAGE_EXTENSIONS
+            or file.image_label_version == IMAGE_LABEL_VERSION
+            or parser.image_model is None
+            or file.sha256 is None
+            or file.status not in {"ready", "cataloged"}
+        ):
+            return
+        try:
+            if data is None:
+                data = _read(path, info)
+                if hashlib.sha256(data).hexdigest() != file.sha256:
+                    return
+            labels = parser.label_image(data).image_labels
+            if labels is None or _fingerprint(self._file_info(file, path)) != _fingerprint(info):
+                return
+        except (DocumentError, FileAccessError, OSError):
+            return
+        self.store.save_image_labels(
+            file.id, file.version, file.sha256, IMAGE_LABEL_VERSION, labels
+        )
 
     def _index(
         self,
@@ -705,6 +743,7 @@ class Library:
             and file.status not in {"pending", "missing", "failed"}
             and signature == _stored_fingerprint(file)
         ):
+            self._backfill_image_labels(file, parser, path, info)
             return True
         sha = None
         if not metadata:
@@ -723,6 +762,7 @@ class Library:
         ):
             if signature != _stored_fingerprint(file):
                 self.store.update_file_stat(file.id, signature)
+            self._backfill_image_labels(file, parser, path, info, data)
             return True
 
         # A new file has no passages to invalidate. Its first fingerprint and text can commit together.
@@ -734,6 +774,7 @@ class Library:
         )
         name_terms = " ".join(keyword_terms(file.name))
         status, reason = "ready", ""
+        image_labels = None
         try:
             if metadata:
                 raw = file_metadata(path, file.extension)
@@ -745,6 +786,7 @@ class Library:
             else:
                 parsed = parser.parse(data, file.extension)
                 raw, reason = parsed.sections, parsed.notice
+                image_labels = parsed.image_labels
             sections = [(section, split_section(section)) for section in raw]
             sections = [(section, chunks) for section, chunks in sections if chunks]
             current = self._file_info(file, path)
@@ -753,6 +795,7 @@ class Library:
         except DocumentError as error:
             status, reason = ("cataloged" if metadata else "failed"), str(error)
             sections = []
+            image_labels = None
         except (OSError, FileAccessError) as error:
             self.store.unavailable(file.id, "failed", _reason(error))
             return True
@@ -761,7 +804,7 @@ class Library:
             if file.extension == ".pdf":
                 status, reason = "ocr", reason or "PDF 未提取或识别到可索引文字。"
             elif file.extension in IMAGE_EXTENSIONS:
-                status, reason = "cataloged", "未识别到文字，已登记文件名和路径。"
+                status, reason = "cataloged", reason or "未识别到图片文字。"
             else:
                 status, reason = "empty", "未提取到可索引的文本。"
         if version is None:
@@ -770,6 +813,10 @@ class Library:
             )
         else:
             self.store.finish_index(file.id, version, status, reason, name_terms, sections)
+        if image_labels is not None and sha is not None:
+            self.store.save_image_labels(
+                file.id, 1 if version is None else version, sha, IMAGE_LABEL_VERSION, image_labels
+            )
         return True
 
     def metadata_current(self, file: FileRecord) -> bool:

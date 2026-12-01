@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
@@ -9,8 +10,16 @@ import pytest
 from PIL import Image
 from pypdf import PdfWriter
 
-from filemind.documents import OCR_PARSER_VERSION, DocumentError, DocumentParser, _pdf_document
+from filemind.documents import (
+    OCR_PARSER_VERSION,
+    DocumentError,
+    DocumentParser,
+    ParsedDocument,
+    Section,
+    _pdf_document,
+)
 from filemind.library import FileAccessError, Library
+from filemind.qa import Questions
 from filemind.search import Search
 from filemind.storage import SearchScope
 from filemind.text_index import PASSAGE_TOKENS, bge_tokenizer
@@ -168,6 +177,65 @@ def test_pdf_ocr_limit_retains_native_text(
     assert [section.location for section in parsed.sections] == ["第 1 页"]
     assert "Native searchable heading" in parsed.sections[0].text
     assert "有 1 页未完成 OCR" in parsed.notice
+
+
+def test_image_labels_backfill_preserves_ocr_and_replaces_stale_labels(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scanned_page: Image.Image
+) -> None:
+    source = tmp_path / "photos"
+    source.mkdir()
+    picture = source / "asset.png"
+    scanned_page.save(picture)
+    source_id = library.link_directory(source)
+    original = library.preview_file(library.store.files()[0].id)
+    library.set_file_tags(original.file.id, ("手工标签",))
+    with closing(sqlite3.connect(library.paths.database)) as connection, connection:
+        connection.execute("DROP TABLE image_label_terms")
+        connection.execute("ALTER TABLE files DROP COLUMN image_label_version")
+        connection.execute("ALTER TABLE files DROP COLUMN image_labels")
+        connection.execute("PRAGMA user_version = 8")
+    library.store.initialize()
+
+    monkeypatch.setattr("filemind.library.image_model_installed", lambda _: True)
+    calls = []
+
+    def labels_only(parser: DocumentParser, data: bytes) -> ParsedDocument:
+        calls.append(len(data))
+        return ParsedDocument([], image_labels=("自行车",))
+
+    monkeypatch.setattr(DocumentParser, "label_image", labels_only)
+    library.refresh(verify=False)
+    library.refresh(verify=False)
+    assert len(calls) == 1
+    preserved = library.preview(original.chunk_id, original.file.version)
+    assert preserved.file.id == original.file.id and preserved.text == original.text
+    assert preserved.file.image_labels == "自行车"
+    assert library.store.file_tags(original.file.id) == ("手工标签",)
+
+    search = Search(library)
+    query = "哪张照片里有单车"
+    hit = search.find(query, "keyword").hits[0]
+    assert hit.file.id == original.file.id and hit.passages == ()
+    assert search.find(query, "filename").hits == ()
+    assert Questions(search).ask(query, "keyword").citations == ()
+    assert not search.find(query, "keyword", SearchScope(extension=".pdf")).hits
+
+    Image.new("RGB", (300, 300), "black").save(picture)
+    assert search.find(query, "keyword").hits == ()
+
+    def updated_image(parser: DocumentParser, data: bytes, extension: str) -> ParsedDocument:
+        return ParsedDocument([Section("图片 · OCR", "Updated text")], image_labels=("键盘",))
+
+    monkeypatch.setattr(DocumentParser, "parse", updated_image)
+    library.refresh(verify=False)
+    keyboard = search.find("键盘", "keyword").hits[0]
+    assert keyboard.file.id == original.file.id
+    assert keyboard.file.version == original.file.version + 1
+    assert keyboard.file.image_labels == "键盘"
+    assert search.find(query, "keyword").hits == ()
+    assert search.find("Updated text", "keyword").hits[0].passages[0].text == "Updated text"
+    library.store.remove_source(source_id)
+    assert library.store.image_label_ranks(("t" + "键盘".encode().hex(),), SearchScope()) == []
 
 
 def test_pdf_with_invalid_font_unicode_remains_searchable(library: Library, tmp_path: Path) -> None:

@@ -108,11 +108,13 @@ class Search:
             if mode == "hybrid":
                 mode = "semantic"
         keyword_rows = []
+        image_ids = []
         if mode != "semantic":
             terms = significant_terms(query)
             keyword_rows = self.store.keyword_ranks(" AND ".join(terms), scope)
             if not keyword_rows and len(terms) >= 3:
                 keyword_rows = self.store.keyword_ranks(" OR ".join(terms), scope, terms=terms)
+            image_ids = self.store.image_label_ranks(terms, scope)
         catalog_ids = []
         if mode != "semantic" and not scope.content_only:
             terms = catalog_terms(query).split()[:24]
@@ -121,6 +123,7 @@ class Search:
         file_ids = {file_id for file_id, _ in keyword_rows}
         file_ids.update(file_id for file_id, _ in semantic_rows)
         file_ids.update(catalog_ids)
+        file_ids.update(image_ids)
         files = self.store.files_by_id(file_ids)
         current: dict[int, bool] = {}
         rank_limit = max(150, limit * 4)
@@ -153,6 +156,12 @@ class Search:
                 key = _content_hash(file) or file_id
                 catalog.setdefault(key, keyword.get(key, (file_id, [])))
         keyword = {**catalog, **keyword}
+        for file_id in image_ids:
+            file = files.get(file_id)
+            if file is not None and self.library.metadata_current(file):
+                key = _content_hash(file) or file_id
+                if key not in keyword:
+                    catalog[key] = keyword[key] = (file_id, [])
         if mode == "hybrid":
             ranked = _fuse(keyword, semantic)
         else:
