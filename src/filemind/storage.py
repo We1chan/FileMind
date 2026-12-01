@@ -579,7 +579,10 @@ class LocalStore:
             )
             values.extend((name, name))
         if status == "tasks":
-            filters.append("f.status IN ('failed', 'ocr', 'empty', 'pending', 'missing')")
+            filters.append(
+                "(f.status IN ('failed', 'ocr', 'empty', 'pending', 'missing') "
+                "OR (f.status = 'ready' AND f.reason != ''))"
+            )
         elif status == "searchable":
             filters.append("f.status NOT IN ('missing', 'failed')")
         where = f"WHERE {' AND '.join(filters)}" if filters else ""
@@ -1117,7 +1120,7 @@ class LocalStore:
                     chunk_id,
                     (
                         "\n".join(filter(None, (name[:100], heading[:100]))) + "\n"
-                        if parser_version
+                        if parser_version == OFFICE_PARSER_VERSION
                         else ""
                     )
                     + text[start:end],
@@ -1146,7 +1149,7 @@ class LocalStore:
                     JOIN chunks c INDEXED BY chunks_section ON c.section_id = s.id
                     WHERE d.sha256 IS NOT NULL AND d.sha256 = f.sha256 AND d.id != f.id
                       AND d.extension = f.extension AND d.parser_version = f.parser_version
-                      AND (f.parser_version = 0 OR d.name = f.name)
+                      AND (f.parser_version != ? OR d.name = f.name)
                       AND s.location = original.location AND s.heading = original.heading
                       AND s.text = original.text AND c.start = p.start AND c.end = p.end
                       AND c.model_fingerprint = ? AND c.vector IS NOT NULL
@@ -1154,7 +1157,7 @@ class LocalStore:
                 ) FROM chunks p JOIN sections original ON original.id = p.section_id
                 JOIN files f ON f.id = original.file_id
                 WHERE p.id IN ({placeholders}) AND f.sha256 IS NOT NULL""",
-                (fingerprint, *chunk_ids),
+                (OFFICE_PARSER_VERSION, fingerprint, *chunk_ids),
             )
             return {chunk_id: vector for chunk_id, vector in rows if vector is not None}
 

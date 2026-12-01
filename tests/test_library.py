@@ -1,11 +1,15 @@
 import os
 from contextlib import closing
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from PIL import Image
+from pypdf import PdfWriter
 
-from filemind.documents import DocumentError, DocumentParser
+from filemind.documents import OCR_PARSER_VERSION, DocumentError, DocumentParser, _pdf_document
 from filemind.library import FileAccessError, Library
 from filemind.search import Search
 from filemind.storage import SearchScope
@@ -23,13 +27,13 @@ def test_batch_parser_reuses_process_and_recovers_after_timeout(
     with closing(DocumentParser(tmp_path / "parser")) as parser:
         expected = parser.parse(pdf.read_bytes(), ".pdf")
         process = parser._process
-        assert process is not None and expected[0].text.strip() == "PDF scheduler"
+        assert process is not None and expected.sections[0].text.strip() == "PDF scheduler"
 
         with pytest.raises(DocumentError):
             parser.parse(b"invalid zip", ".docx")
         assert any(
             section.text == "Word scheduler"
-            for section in parser.parse(sheet.read_bytes(), ".docx")
+            for section in parser.parse(sheet.read_bytes(), ".docx").sections
         )
         assert parser._process is process
 
@@ -38,7 +42,7 @@ def test_batch_parser_reuses_process_and_recovers_after_timeout(
             return b""
 
         with monkeypatch.context() as patch:
-            patch.setattr("filemind.documents.PARSE_TIMEOUT", 0.1)
+            patch.setattr("filemind.documents.OCR_PARSE_TIMEOUT", 0.1)
             patch.setattr(parser, "_exchange", wait_until_killed)
             with pytest.raises(DocumentError, match="解析超过"):
                 parser.parse(pdf.read_bytes(), ".pdf")
@@ -104,6 +108,66 @@ def test_binary_locations_and_ocr(library: Library, tmp_path: Path) -> None:
         passage = search.find(term, "keyword").hits[0].passages[0]
         assert passage.location == location
         assert term in passage.text
+
+
+def test_ocr_indexes_an_image_and_reindexes_an_existing_scanned_pdf(
+    library: Library, tmp_path: Path, scanned_page: Image.Image
+) -> None:
+    screenshot = tmp_path / "screenshot.png"
+    scanned_page.save(screenshot)
+    assert library.import_files([screenshot]).count == 1
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    scanned = inbox / "attachment.pdf"
+    raster = BytesIO()
+    scanned_page.save(raster, format="PDF")
+    with PdfWriter() as writer:
+        writer.add_blank_page(width=200, height=200)
+        writer.append(BytesIO(raster.getvalue()))
+        writer.write(scanned)
+
+    library.register_directory(inbox)
+    library.scan(library.store.sources()[0], lambda: False, catalog_only=True)
+    old = next(file for file in library.store.files() if file.name == scanned.name)
+    info = scanned.stat()
+    fingerprint = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, f"{info.st_dev}:{info.st_ino}")
+    digest = sha256(scanned.read_bytes()).hexdigest()
+    library.store.finish_first_index(old.id, digest, fingerprint, 0, "ocr", "需要 OCR", "", [])
+    library.refresh(verify=False)
+
+    updated = library.store.file(old.id)
+    assert updated is not None and updated.status == "ready"
+    assert (updated.version, updated.parser_version, updated.sha256) == (
+        2,
+        OCR_PARSER_VERSION,
+        digest,
+    )
+    search = Search(library)
+    for extension, location in ((".png", "图片 · OCR"), (".pdf", "第 2 页 · OCR")):
+        scope = SearchScope(extension=extension, content_only=True)
+        passages = search.find("SATURN TRANSIT", "keyword", scope).hits[0].passages
+        passage = library.preview(passages[0].chunk_id, passages[0].file.version)
+        assert passage.location == location and "SATURN TRANSIT" in passage.text
+
+
+def test_pdf_ocr_limit_retains_native_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scanned_page: Image.Image
+) -> None:
+    native = tmp_path / "native.pdf"
+    write_pdf(native, ["Native searchable heading"])
+    raster, mixed = BytesIO(), BytesIO()
+    scanned_page.save(raster, format="PDF")
+    with PdfWriter() as writer:
+        writer.append(native)
+        writer.append(BytesIO(raster.getvalue()))
+        writer.write(mixed)
+
+    monkeypatch.setattr("filemind.documents.PDF_OCR_SECONDS", 0)
+    parsed = _pdf_document(mixed.getvalue())
+    assert [section.location for section in parsed.sections] == ["第 1 页"]
+    assert "Native searchable heading" in parsed.sections[0].text
+    assert "有 1 页未完成 OCR" in parsed.notice
 
 
 def test_pdf_with_invalid_font_unicode_remains_searchable(library: Library, tmp_path: Path) -> None:

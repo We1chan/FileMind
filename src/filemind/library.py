@@ -19,7 +19,10 @@ from filemind.config import AppPaths, checkout_data_dir, installed_data_dir
 from filemind.documents import (
     ARCHIVE_EXTENSIONS,
     EXTENSIONS,
+    IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
+    OCR_EXTENSIONS,
+    OCR_PARSER_VERSION,
     SHEET_EXTENSIONS,
     SLIDE_EXTENSIONS,
     TEXT_EXTENSIONS,
@@ -69,6 +72,7 @@ _SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 _FORMAT_TAGS = {
+    **dict.fromkeys(IMAGE_EXTENSIONS, "图片"),
     **dict.fromkeys(SLIDE_EXTENSIONS, "演示文稿"),
     ".ppt": "演示文稿",
     **dict.fromkeys(SHEET_EXTENSIONS, "表格"),
@@ -687,9 +691,12 @@ class Library:
 
         signature = _fingerprint(info)
         metadata = file.extension not in TEXT_EXTENSIONS or info.st_size > MAX_FILE_BYTES
-        parser_version = (
-            OFFICE_PARSER_VERSION if not metadata and file.extension in RECHUNKED_EXTENSIONS else 0
-        )
+        parser_version = 0
+        if not metadata:
+            if file.extension in OCR_EXTENSIONS:
+                parser_version = OCR_PARSER_VERSION
+            elif file.extension in RECHUNKED_EXTENSIONS:
+                parser_version = OFFICE_PARSER_VERSION
         current_parser = file.parser_version == parser_version
         if (
             not force
@@ -736,7 +743,8 @@ class Library:
                 elif not raw or not any(section.text.strip() for section in raw):
                     reason = "已登记文件名和路径。"
             else:
-                raw = parser.parse(data, file.extension)
+                parsed = parser.parse(data, file.extension)
+                raw, reason = parsed.sections, parsed.notice
             sections = [(section, split_section(section)) for section in raw]
             sections = [(section, chunks) for section, chunks in sections if chunks]
             current = self._file_info(file, path)
@@ -750,11 +758,12 @@ class Library:
             return True
 
         if not sections and not metadata and status == "ready":
-            status, reason = (
-                ("ocr", "PDF 无可提取文本，需要 OCR。")
-                if file.extension == ".pdf"
-                else ("empty", "未提取到可索引的文本。")
-            )
+            if file.extension == ".pdf":
+                status, reason = "ocr", reason or "PDF 未提取或识别到可索引文字。"
+            elif file.extension in IMAGE_EXTENSIONS:
+                status, reason = "cataloged", "未识别到文字，已登记文件名和路径。"
+            else:
+                status, reason = "empty", "未提取到可索引的文本。"
         if version is None:
             self.store.finish_first_index(
                 file.id, sha, signature, parser_version, status, reason, name_terms, sections

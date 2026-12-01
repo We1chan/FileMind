@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 from pathlib import Path
+from time import monotonic
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import Element
@@ -25,6 +26,10 @@ SLIDE_EXTENSIONS = (".pptx", ".pptm")
 LEGACY_OFFICE_EXTENSIONS = (".doc", ".ppt")
 SHEET_EXTENSIONS = (".xlsx", ".xls", ".xlsm", ".xlsb")
 ARCHIVE_EXTENSIONS = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+OCR_EXTENSIONS = (".pdf", *IMAGE_EXTENSIONS)
+OCR_PARSER_VERSION = 2
+OCR_LOCATION_SUFFIX = " · OCR"
 TEXT_EXTENSIONS = (
     ".pdf",
     *WORD_EXTENSIONS,
@@ -33,6 +38,7 @@ TEXT_EXTENSIONS = (
     *LEGACY_OFFICE_EXTENSIONS,
     ".md",
     ".txt",
+    *IMAGE_EXTENSIONS,
 )
 EXTENSIONS = (*TEXT_EXTENSIONS, *ARCHIVE_EXTENSIONS, ".exe")
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -43,11 +49,15 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_PAGES = 1_000
 OFFICE_GROUP_CHARS = 320
 PARSE_TIMEOUT = 25
+OCR_PARSE_TIMEOUT = 75
+PDF_OCR_SECONDS = 55
 PARSER_BATCH_SIZE = 32
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 _REQUEST = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
-_BATCH_EXTENSIONS = frozenset((".pdf", *WORD_EXTENSIONS, *SLIDE_EXTENSIONS, *SHEET_EXTENSIONS))
+_BATCH_EXTENSIONS = frozenset(
+    (*OCR_EXTENSIONS, *WORD_EXTENSIONS, *SLIDE_EXTENSIONS, *SHEET_EXTENSIONS)
+)
 _INVALID_UNICODE = dict.fromkeys(range(0xD800, 0xE000), "\ufffd")
 
 
@@ -61,6 +71,12 @@ class Section:
     text: str
     first_line: int | None = None
     heading: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedDocument:
+    sections: list[Section]
+    notice: str = ""
 
 
 def file_extension(path: Path) -> str:
@@ -81,11 +97,15 @@ def _parser_environment(temp_dir: Path) -> dict[str, str]:
     return dict(os.environ, TMP=directory, TEMP=directory, TMPDIR=directory)
 
 
-def parse_document(data: bytes, extension: str, *, temp_dir: Path) -> list[Section]:
+def _parse_timeout(extension: str) -> int:
+    return OCR_PARSE_TIMEOUT if extension in OCR_EXTENSIONS else PARSE_TIMEOUT
+
+
+def parse_document(data: bytes, extension: str, *, temp_dir: Path) -> ParsedDocument:
     if len(data) > MAX_FILE_BYTES:
         raise DocumentError("文件超过 32 MiB。")
     if extension in (".md", ".txt"):
-        return _collect(_text_sections(data))
+        return ParsedDocument(_collect(_text_sections(data)))
     if extension not in TEXT_EXTENSIONS:
         raise DocumentError("不支持此文件格式。")
 
@@ -95,21 +115,23 @@ def parse_document(data: bytes, extension: str, *, temp_dir: Path) -> list[Secti
             input=data,
             capture_output=True,
             env=_parser_environment(temp_dir),
-            timeout=PARSE_TIMEOUT,
+            timeout=_parse_timeout(extension),
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired as error:
-        raise DocumentError("解析超过 25 秒。") from error
+        raise DocumentError(f"解析超过 {_parse_timeout(extension)} 秒。") from error
     if process.returncode:
         raise DocumentError("无法解析文件。请检查文件格式及完整性。")
     return _decode_result(process.stdout)
 
 
-def _decode_result(payload: bytes) -> list[Section]:
+def _decode_result(payload: bytes) -> ParsedDocument:
     result = json.loads(payload)
     if "error" in result:
         raise DocumentError(result["error"])
-    return [Section(**item) for item in result["sections"]]
+    return ParsedDocument(
+        [Section(**item) for item in result["sections"]], result.get("notice", "")
+    )
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes:
@@ -120,7 +142,7 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
 
 
 class DocumentParser:
-    """Reuse an isolated process for a sequence of modern Office and PDF snapshots."""
+    """Reuse an isolated process for PDFs, images and modern Office snapshots."""
 
     def __init__(self, temp_dir: Path) -> None:
         self.temp_dir = temp_dir
@@ -128,7 +150,7 @@ class DocumentParser:
         self._remaining = 0
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FileMind parser")
 
-    def parse(self, data: bytes, extension: str) -> list[Section]:
+    def parse(self, data: bytes, extension: str) -> ParsedDocument:
         if extension not in _BATCH_EXTENSIONS:
             return parse_document(data, extension, temp_dir=self.temp_dir)
         if len(data) > MAX_FILE_BYTES:
@@ -146,13 +168,14 @@ class DocumentParser:
             self._remaining = PARSER_BATCH_SIZE
         self._remaining -= 1
         reply = self._io.submit(self._exchange, self._process, extension.encode("ascii"), data)
+        timeout = _parse_timeout(extension)
         try:
-            return _decode_result(reply.result(timeout=PARSE_TIMEOUT))
+            return _decode_result(reply.result(timeout=timeout))
         except DocumentError:
             raise
         except TimeoutError as error:
             self._stop()
-            raise DocumentError(f"解析超过 {PARSE_TIMEOUT} 秒。") from error
+            raise DocumentError(f"解析超过 {timeout} 秒。") from error
         except (EOFError, OSError, ValueError, TypeError, KeyError) as error:
             self._stop()
             raise DocumentError("无法解析文件。请检查文件格式及完整性。") from error
@@ -233,7 +256,7 @@ def _collect(sections: Iterator[Section]) -> list[Section]:
     return result
 
 
-def _pdf_sections(data: bytes) -> Iterator[Section]:
+def _pdf_sections(data: bytes, scan_pages: list[int]) -> Iterator[Section]:
     from pypdf import PdfReader, apply_configuration
 
     with apply_configuration(
@@ -253,11 +276,44 @@ def _pdf_sections(data: bytes) -> Iterator[Section]:
         stream_bytes = 0
         for number, page in enumerate(reader.pages, 1):
             contents = page.get_contents()
-            page_bytes = len(contents.get_data()) if contents else 0
+            page_bytes = len(contents.get_data()) if contents is not None else 0
             stream_bytes += page_bytes
             if page_bytes > MAX_XML_BYTES or stream_bytes > MAX_ARCHIVE_BYTES:
                 raise DocumentError("PDF 解压后的内容超过解析上限。")
-            yield Section(f"第 {number} 页", page.extract_text())
+            text = page.extract_text()
+            if text.strip():
+                yield Section(f"第 {number} 页", text)
+            elif page_bytes:
+                scan_pages.append(number)
+
+
+def _pdf_document(data: bytes) -> ParsedDocument:
+    deadline = monotonic() + PDF_OCR_SECONDS
+    scan_pages: list[int] = []
+    sections = _collect(_pdf_sections(data, scan_pages))
+    if not scan_pages:
+        return ParsedDocument(sections)
+
+    from filemind.ocr import pdf_text
+
+    texts, notice = pdf_text(data, scan_pages, deadline)
+    if texts:
+        sections.extend(
+            Section(f"第 {number} 页{OCR_LOCATION_SUFFIX}", text) for number, text in texts.items()
+        )
+        sections.sort(key=lambda section: int(section.location.split()[1]))
+        sections = _collect(iter(sections))
+    return ParsedDocument(sections, notice)
+
+
+def _image_document(data: bytes) -> ParsedDocument:
+    from filemind.ocr import OcrError, image_text
+
+    try:
+        text = image_text(data)
+    except OcrError as error:
+        raise DocumentError(str(error)) from error
+    return ParsedDocument(_collect(iter((Section(f"图片{OCR_LOCATION_SUFFIX}", text),))))
 
 
 def _xml(archive: ZipFile, part: str) -> Element:
@@ -531,8 +587,10 @@ def _parse_result(data: bytes, extension: str) -> dict:
         if len(data) > MAX_FILE_BYTES:
             raise DocumentError("文件超过 32 MiB。")
         if extension == ".pdf":
-            sections = _pdf_sections(data)
-        elif extension in SHEET_EXTENSIONS:
+            return asdict(_pdf_document(data))
+        if extension in IMAGE_EXTENSIONS:
+            return asdict(_image_document(data))
+        if extension in SHEET_EXTENSIONS:
             sections = _sheet_sections(data)
         elif extension in LEGACY_OFFICE_EXTENSIONS:
             sections = _row_sections(

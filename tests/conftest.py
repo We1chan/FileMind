@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageDraw, ImageFont
 
 from filemind import library as library_module
 from filemind.config import AppPaths
@@ -27,3 +28,11 @@ def library(tmp_path: Path) -> Library:
     store = LocalStore(paths.database)
     store.initialize()
     return Library(paths, store)
+
+
+@pytest.fixture
+def scanned_page() -> Image.Image:
+    image = Image.new("RGB", (1100, 450), "white")
+    font = ImageFont.load_default(size=76)
+    ImageDraw.Draw(image).text((75, 130), "SATURN TRANSIT", font=font, fill="black")
+    return image

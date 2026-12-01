@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from filemind.documents import (
     ARCHIVE_EXTENSIONS,
+    IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
     SHEET_EXTENSIONS,
     SLIDE_EXTENSIONS,
@@ -36,6 +37,7 @@ _GROUPS = (
     ("文档", (".pdf", ".doc", ".txt", ".md", *WORD_EXTENSIONS)),
     ("表格", SHEET_EXTENSIONS),
     ("演示文稿", (".ppt", *SLIDE_EXTENSIONS)),
+    ("图片", IMAGE_EXTENSIONS),
     ("压缩包", ARCHIVE_EXTENSIONS),
     ("应用程序", (".exe",)),
 )

@@ -1,10 +1,13 @@
 import os
 import subprocess
 import sys
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 
 import pytest
+from PIL import Image
+from pypdf import PdfWriter
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
@@ -557,11 +560,24 @@ def test_desktop_import_search_and_open_citation(
         close_window(window)
 
 
-def test_pdf_result_opens_physical_page_and_reader_controls(app: QApplication, tmp_path: Path):
+@pytest.mark.parametrize("scanned", [False, True], ids=["text", "ocr"])
+def test_pdf_result_opens_physical_page_and_reader_controls(
+    app: QApplication, tmp_path: Path, scanned_page: Image.Image, scanned: bool
+):
     from samples.materialize import write_pdf
 
     source = tmp_path / "课程笔记.pdf"
-    write_pdf(source, ["Contents", "Scheduling"])
+    if scanned:
+        native = tmp_path / "contents.pdf"
+        write_pdf(native, ["Contents"])
+        raster = BytesIO()
+        scanned_page.save(raster, format="PDF")
+        with PdfWriter() as writer:
+            writer.append(native)
+            writer.append(BytesIO(raster.getvalue()))
+            writer.write(source)
+    else:
+        write_pdf(source, ["Contents", "Scheduling"])
 
     paths = AppPaths.resolve(tmp_path / "app")
     paths.prepare()
@@ -572,7 +588,7 @@ def test_pdf_result_opens_physical_page_and_reader_controls(app: QApplication, t
         window.show()
         window.navigation.setCurrentRow(1)
         page = window.search_page
-        page.query.setText("Scheduling")
+        page.query.setText("SATURN TRANSIT" if scanned else "Scheduling")
         page.mode.setCurrentIndex(1)
         page.find_button.click()
         wait_for_task(window)

@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 
 from filemind.config import AppPaths
 from filemind.continuous import ContinuousIndex
-from filemind.documents import EXTENSIONS
+from filemind.documents import EXTENSIONS, OCR_LOCATION_SUFFIX
 from filemind.library import DuplicateReport, FileAccessError, ImportReport, Library, suggested_tags
 from filemind.organize import OrganizationSnapshot
 from filemind.qa import Questions, RemoteSettings
@@ -1336,7 +1336,8 @@ class MainWindow(QMainWindow):
     def _show_preview(self, passage: Passage, page: int, quote: str = "", pdf_data=None) -> None:
         if self.pages.currentIndex() != page:
             return
-        self.detail_title.setText("原文预览")
+        is_ocr = passage.location.endswith(OCR_LOCATION_SUFFIX)
+        self.detail_title.setText("OCR 识别文本" if is_ocr else "原文预览")
         self.detail_hint.setText(
             f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
         )
@@ -1360,13 +1361,12 @@ class MainWindow(QMainWindow):
         self.preview.show()
         self.preview.ensureCursorVisible()
         if pdf_data is not None:
-            parts = passage.location.split()
+            parts = passage.location.removesuffix(OCR_LOCATION_SUFFIX).split()
+            term = "" if is_ocr else self.search_page.query.text().strip()[:MAX_QUERY_CHARS]
             if (
                 len(parts) == 3
                 and parts[1].isdigit()
-                and self.pdf.open_page(
-                    pdf_data, int(parts[1]), self.search_page.query.text().strip()[:MAX_QUERY_CHARS]
-                )
+                and self.pdf.open_page(pdf_data, int(parts[1]), term)
             ):
                 self.detail_title.hide()
                 self.detail_hint.hide()
@@ -1384,4 +1384,4 @@ class MainWindow(QMainWindow):
         self.detail_title.show()
         self.detail_hint.show()
         self.preview.show()
-        self.statusBar().showMessage("此页无法渲染，已显示索引对应的原文摘录。", 6000)
+        self.statusBar().showMessage("此页无法渲染，已显示对应的索引文本。", 6000)
