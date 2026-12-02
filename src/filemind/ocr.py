@@ -12,6 +12,10 @@ from PIL import Image, ImageOps
 _IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "BMP")
 _MAX_IMAGE_PIXELS = 24_000_000
 _RENDER_SIDE = 2_000
+# The detector rounds dimensions to multiples of 32.
+_DETECTOR_STRIDE = 32
+_DETECTOR_MAX_SIDE = 1_984
+_DETECTOR_PREFERRED_SHORT_SIDE = 736
 
 
 class OcrError(ValueError):
@@ -26,6 +30,8 @@ def _engine():
         models = Path(rapidocr.__file__).parent / "models"
         params = {
             "Global.log_level": "error",
+            "Det.limit_type": "max",
+            "Det.limit_side_len": _DETECTOR_MAX_SIDE,
             "EngineConfig.onnxruntime.intra_op_num_threads": 2,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         }
@@ -46,9 +52,29 @@ def _engine():
         raise OcrError("无法加载本地 OCR，请检查项目依赖。") from error
 
 
+def _prepare_ocr_image(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    scale = min(
+        max(1.0, _DETECTOR_PREFERRED_SHORT_SIDE / min(width, height)),
+        _DETECTOR_MAX_SIDE / max(width, height),
+    )
+    if scale != 1:
+        image = image.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.Resampling.BILINEAR,
+        )
+    # Pad thin inputs so RapidOCR does not stretch them to its minimum side length.
+    width, height = image.size
+    right = max(0, _DETECTOR_STRIDE - width)
+    bottom = max(0, _DETECTOR_STRIDE - height)
+    if right or bottom:
+        image = ImageOps.expand(image.convert("RGB"), (0, 0, right, bottom), fill="white")
+    return image
+
+
 def recognize_image(image: Image.Image) -> str:
     try:
-        result = _engine()(image)
+        result = _engine()(_prepare_ocr_image(image))
     except OcrError:
         raise
     except Exception as error:

@@ -21,6 +21,7 @@ from filemind.documents import (
     EXTENSIONS,
     IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
+    OCR_COMPATIBLE_PARSER_VERSION,
     OCR_EXTENSIONS,
     OCR_PARSER_VERSION,
     SHEET_EXTENSIONS,
@@ -735,7 +736,12 @@ class Library:
                 parser_version = OCR_PARSER_VERSION
             elif file.extension in RECHUNKED_EXTENSIONS:
                 parser_version = OFFICE_PARSER_VERSION
-        current_parser = file.parser_version == parser_version
+        # Retry failures from the old OCR parser and keep its successful passages and labels.
+        current_parser = file.parser_version == parser_version or (
+            parser_version == OCR_PARSER_VERSION
+            and file.parser_version == OCR_COMPATIBLE_PARSER_VERSION
+            and file.status in {"ready", "cataloged", "ocr"}
+        )
         if (
             not force
             and current_parser

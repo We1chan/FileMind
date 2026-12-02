@@ -28,7 +28,8 @@ SHEET_EXTENSIONS = (".xlsx", ".xls", ".xlsm", ".xlsb")
 ARCHIVE_EXTENSIONS = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 OCR_EXTENSIONS = (".pdf", *IMAGE_EXTENSIONS)
-OCR_PARSER_VERSION = 2
+OCR_COMPATIBLE_PARSER_VERSION = 2
+OCR_PARSER_VERSION = 3
 OCR_LOCATION_SUFFIX = " · OCR"
 TEXT_EXTENSIONS = (
     ".pdf",
@@ -53,6 +54,7 @@ OCR_PARSE_TIMEOUT = 75
 PDF_OCR_SECONDS = 55
 PARSER_BATCH_SIZE = 32
 MAX_RESULT_BYTES = 64 * 1024 * 1024
+MAX_PARSER_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 _REQUEST = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
 _LABEL_REQUEST = "--label"
@@ -645,6 +647,8 @@ def _parse_result(data: bytes, extension: str) -> dict:
         result = {"sections": [asdict(item) for item in _collect(sections)]}
     except DocumentError as error:
         result = {"error": str(error)}
+    except MemoryError:
+        result = {"error": "文件解析超过内存上限。"}
     except Exception:
         result = {"error": "无法解析文件。请检查文件格式及完整性。"}
     return result
@@ -676,6 +680,12 @@ def _serve_batch(source: BinaryIO, sink: BinaryIO) -> None:
 
 
 def _parser_main() -> None:
+    if os.name == "nt":
+        from filemind.windows import limit_current_process_memory
+
+        # Apply the limit in the interpreter that parses content, including when
+        # the Windows virtual-environment launcher started this process.
+        limit_current_process_memory(MAX_PARSER_MEMORY_BYTES)
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     if sys.argv[1] == "--batch":
         _serve_batch(source, sink)

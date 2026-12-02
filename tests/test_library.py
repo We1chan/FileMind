@@ -11,6 +11,7 @@ from PIL import Image
 from pypdf import PdfWriter
 
 from filemind.documents import (
+    OCR_COMPATIBLE_PARSER_VERSION,
     OCR_PARSER_VERSION,
     DocumentError,
     DocumentParser,
@@ -177,6 +178,61 @@ def test_pdf_ocr_limit_retains_native_text(
     assert [section.location for section in parsed.sections] == ["第 1 页"]
     assert "Native searchable heading" in parsed.sections[0].text
     assert "有 1 页未完成 OCR" in parsed.notice
+
+
+def test_ocr_refresh_recovers_thin_png_timeout_and_keeps_prior_passages(
+    library: Library, tmp_path: Path, scanned_page: Image.Image
+) -> None:
+    source = tmp_path / "inbox"
+    source.mkdir()
+    screenshot = source / "a-screenshot.png"
+    scanned_page.save(screenshot)
+    for name, size in (("b-vertical.png", (1, 400)), ("c-horizontal.png", (2000, 1))):
+        Image.new("RGB", size, "white").save(source / name)
+    library.register_directory(source)
+    library.scan(library.store.sources()[0], lambda: False, catalog_only=True)
+
+    files = {file.name: file for file in library.store.files()}
+    screenshot_id = files[screenshot.name].id
+    library.retry(screenshot_id)
+    kept = library.preview_file(screenshot_id)
+    with closing(sqlite3.connect(library.paths.database)) as connection, connection:
+        connection.execute(
+            "UPDATE files SET parser_version = ? WHERE id = ?",
+            (OCR_COMPATIBLE_PARSER_VERSION, screenshot_id),
+        )
+
+    thin_names = ("b-vertical.png", "c-horizontal.png")
+    for name in thin_names:
+        path = source / name
+        info = path.stat()
+        fingerprint = (
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            f"{info.st_dev}:{info.st_ino}",
+        )
+        library.store.finish_first_index(
+            files[name].id,
+            sha256(path.read_bytes()).hexdigest(),
+            fingerprint,
+            OCR_COMPATIBLE_PARSER_VERSION,
+            "failed",
+            "解析超过 75 秒。",
+            "",
+            [],
+        )
+
+    library.refresh(verify=False)
+    files = {file.name: file for file in library.store.files()}
+    for name in thin_names:
+        assert (files[name].status, files[name].version, files[name].parser_version) == (
+            "cataloged",
+            2,
+            OCR_PARSER_VERSION,
+        )
+    assert files[screenshot.name].parser_version == OCR_COMPATIBLE_PARSER_VERSION
+    assert "SATURN TRANSIT" in library.preview(kept.chunk_id, kept.file.version).text
 
 
 def test_image_labels_backfill_preserves_ocr_and_replaces_stale_labels(

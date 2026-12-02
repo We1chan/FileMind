@@ -21,6 +21,23 @@ _WM_NCMOUSELEAVE = 0x02A2
 _TME_LEAVE_NONCLIENT = 0x12
 
 
+def limit_current_process_memory(max_bytes: int) -> None:
+    import win32api
+    import win32job
+
+    job = win32job.CreateJobObject(None, "")
+    try:
+        info_class = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, info_class)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
+        limits["JobMemoryLimit"] = max_bytes
+        win32job.SetInformationJobObject(job, info_class, limits)
+        win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
+    finally:
+        # Windows keeps the job alive for as long as the associated process runs.
+        job.Close()
+
+
 class _MouseTracking(ctypes.Structure):
     _fields_ = (
         ("size", ctypes.c_uint),
